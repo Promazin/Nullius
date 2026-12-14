@@ -1,0 +1,42 @@
+# Rust / Soroban
+target/
+Cargo.lock
+*.wasm
+*.optimized.wasm
+
+# Go
+bin/
+*.exe
+vendor/
+
+# Node / TypeScript
+node_modules/
+dist/
+.turbo/
+*.env.local
+
+# Python (circuit tooling)
+__pycache__/
+.venv/
+
+# ZK artifacts (generated — do not commit proving keys)
+circuit/target/
+circuit/*.proof
+circuit/*.vk
+circuit/*.pk
+*.proof
+*.vk
+
+# Secrets
+*.secret
+deployer_keypair.json
+oracle_signers.json
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/settings.json
