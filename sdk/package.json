@@ -1,0 +1,23 @@
+{
+  "name": "@nullius/sdk",
+  "version": "0.1.0",
+  "description": "Nullius — ZK sanctions clearance SDK for Stellar Soroban. Generate non-membership proofs client-side and submit them to consumer contracts.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "lint": "eslint src --ext .ts"
+  },
+  "dependencies": {
+    "@noir-lang/noir_js": "^0.36.0",
+    "@aztec/bb.js": "^0.51.0",
+    "@stellar/stellar-sdk": "^13.0.0",
+    "noir_smt_circuit": "file:../circuit/target/nullius"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "vitest": "^2.1.0"
+  }
+}
