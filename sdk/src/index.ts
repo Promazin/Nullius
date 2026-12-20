@@ -24,6 +24,9 @@
  *   const ok = await nullius.confirm(txHash);
  */
 
+export { Nullius } from './client';
+export type { NulliusConfig } from './client';
+
 export {
   generateClearance,
   requestWitness,
@@ -34,6 +37,7 @@ export {
 
 export {
   submitClearance,
+  confirmTransaction,
   parseVerificationResult,
 } from './contracts/submit';
 

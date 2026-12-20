@@ -4,99 +4,68 @@
  */
 
 import {
-  Asset,
-  Aurora,
+  Address,
   BASE_FEE,
   Keypair,
   Operation,
+  StrKey,
   TransactionBuilder,
+  rpc,
   xdr,
 } from '@stellar/stellar-sdk';
 
 import {
   Clearance,
-  Hex32,
   NulliusDeployment,
   NulliusError,
   VerificationResult,
 } from '../types';
 
-import { hexToBytes, bytesToHex } from '../proof/generate';
+import { hexToBytes } from '../proof/generate';
 
 /** Builds the ScVals for NoirVerifier.verify_proof(). */
 function buildVerifierArgs(clearance: Clearance): xdr.ScVal[] {
-  const proofBytes = xdr.ScBytes(Buffer.from(clearance.proof, 'hex'));
+  const proofBytes = Buffer.from(clearance.proof, 'hex');
+  const rootBytes = Buffer.from(hexToBytes(clearance.publicInputs.smtRoot));
+  const nullifierBytes = Buffer.from(hexToBytes(clearance.publicInputs.nullifier));
+  const contextBytes = Buffer.from(hexToBytes(clearance.publicInputs.context));
 
-  const rootBytes = xdr.ScBytes(Buffer.from(hexToBytes(clearance.publicInputs.smtRoot)));
-  const nullifierBytes = xdr.ScBytes(
-    Buffer.from(hexToBytes(clearance.publicInputs.nullifier)),
-  );
-  const contextBytes = xdr.ScBytes(
-    Buffer.from(hexToBytes(clearance.publicInputs.context)),
-  );
+  const expiryU64 = xdr.Uint64.fromString(clearance.publicInputs.expiry.toString());
 
-  // Struct encoding for PublicInputs { smt_root, nullifier, context, expiry }
-  const expiry = clearance.publicInputs.expiry;
-  const expiryU64 = xdr.Uint64.fromString(expiry.toString());
-  const expiryVal = new xdr.ScVal({ type: xdr.ScValType.scvU64(), u64: expiryU64 });
-
-  const map = new xdr.ScMapEntry([
-    new xdr.ScVal({ type: xdr.ScValType.scvSymbol(), sym: 'smt_root' }),
-    new xdr.ScVal({ type: xdr.ScValType.scvBytes(), bytes: rootBytes }),
-  ]);
-  const map2 = new xdr.ScMapEntry([
-    new xdr.ScVal({ type: xdr.ScValType.scvSymbol(), sym: 'nullifier' }),
-    new xdr.ScVal({ type: xdr.ScValType.scvBytes(), bytes: nullifierBytes }),
-  ]);
-  const map3 = new xdr.ScMapEntry([
-    new xdr.ScVal({ type: xdr.ScValType.scvSymbol(), sym: 'context' }),
-    new xdr.ScVal({ type: xdr.ScValType.scvBytes(), bytes: contextBytes }),
-  ]);
-  const map4 = new xdr.ScMapEntry([
-    new xdr.ScVal({ type: xdr.ScValType.scvSymbol(), sym: 'expiry' }),
-    expiryVal,
+  const structVal = xdr.ScVal.scvMap([
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('context'),
+      val: xdr.ScVal.scvBytes(contextBytes),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('expiry'),
+      val: xdr.ScVal.scvU64(expiryU64),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('nullifier'),
+      val: xdr.ScVal.scvBytes(nullifierBytes),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('smt_root'),
+      val: xdr.ScVal.scvBytes(rootBytes),
+    }),
   ]);
 
-  const structVal = new xdr.ScVal({
-    type: xdr.ScValType.scvMap(),
-    map: [map, map2, map3, map4],
-  });
-
-  return [
-    new xdr.ScVal({ type: xdr.ScValType.scvBytes(), bytes: proofBytes }),
-    structVal,
-  ];
+  return [xdr.ScVal.scvBytes(proofBytes), structVal];
 }
 
 /** Builds the ScVals for NullifierRegistry.consume(). */
 function buildConsumeArgs(clearance: Clearance, consumerAddress: string): xdr.ScVal[] {
-  const nullifierBytes = xdr.ScBytes(
-    Buffer.from(hexToBytes(clearance.publicInputs.nullifier)),
-  );
-  const nullifierVal = new xdr.ScVal({
-    type: xdr.ScValType.scvBytes(),
-    bytes: nullifierBytes,
-  });
-
-  var aid = new xdr.AccountId();
-  aid.setAddress(consumerAddress);
-  const addrVal = new xdr.ScVal({
-    type: xdr.ScValType.scvAddress(),
-    address: new xdr.ScAddress({
-      type: xdr.ScAddressType.scAddressTypeAccount(),
-      accountId: aid,
-    }),
-  });
-
-  return [nullifierVal, addrVal];
+  const nullifierBytes = Buffer.from(hexToBytes(clearance.publicInputs.nullifier));
+  return [
+    xdr.ScVal.scvBytes(nullifierBytes),
+    new Address(consumerAddress).toScVal(),
+  ];
 }
 
 function contractHashFromId(contractId: string): xdr.Hash {
-  const kp = Keypair.fromPublicKey(contractId);
-  const raw = kp.rawPublicKey();
-  const h = new xdr.Hash();
-  Buffer.from(h).set(raw.subarray(0, 32));
-  return h;
+  const raw = StrKey.decodeContract(contractId);
+  return Buffer.from(raw);
 }
 
 /**
@@ -113,16 +82,16 @@ export async function submitClearance(
   deployment: NulliusDeployment,
   clearance: Clearance,
 ): Promise<string> {
-  const server = new Aurora.Server(serverUrl);
-  const account = await server.loadAccount(signerKeypair.publicKey());
+  const server = new rpc.Server(serverUrl);
+  const account = await server.getAccount(signerKeypair.publicKey());
 
-  const tx = new TransactionBuilder(account, {
+  const built = new TransactionBuilder(account, {
     fee: BASE_FEE,
     networkPassphrase,
   })
     .addOperation(
       Operation.invokeHostFunction({
-        func: xdr.HostFunction.hostFnInvokeContract(
+        func: xdr.HostFunction.hostFunctionTypeInvokeContract(
           new xdr.InvokeContractArgs({
             contractAddress: new xdr.ScAddress({
               type: xdr.ScAddressType.scAddressTypeContract(),
@@ -137,7 +106,7 @@ export async function submitClearance(
     )
     .addOperation(
       Operation.invokeHostFunction({
-        func: xdr.HostFunction.hostFnInvokeContract(
+        func: xdr.HostFunction.hostFunctionTypeInvokeContract(
           new xdr.InvokeContractArgs({
             contractAddress: new xdr.ScAddress({
               type: xdr.ScAddressType.scAddressTypeContract(),
@@ -153,16 +122,27 @@ export async function submitClearance(
     .setTimeout(60)
     .build();
 
-  tx.sign(signerKeypair);
+  const prepared = await server.prepareTransaction(built);
+  prepared.sign(signerKeypair);
 
-  const resp = await server.sendTransaction(tx);
+  const resp = await server.sendTransaction(prepared);
   if (resp.status === 'ERROR') {
     throw new NulliusError(
-      `submission failed: ${JSON.stringify(resp.errorResultXdr ?? '')}`,
+      `submission failed: ${JSON.stringify(resp.errorResult ?? '')}`,
       'VERIFICATION_FAILED',
     );
   }
   return resp.hash;
+}
+
+/** Confirms whether a submitted clearance transaction succeeded on-chain. */
+export async function confirmTransaction(
+  serverUrl: string,
+  txHash: string,
+): Promise<boolean> {
+  const server = new rpc.Server(serverUrl);
+  const tx = await server.getTransaction(txHash);
+  return tx.status === rpc.Api.GetTransactionStatus.SUCCESS;
 }
 
 /** Reads the verification result enum value from a verify_proof call result. */
