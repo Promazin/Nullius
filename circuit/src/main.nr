@@ -152,9 +152,11 @@ fn smt_non_membership_root(
     path: [Field; 256],
     indices: [bool; 256],
 ) -> Field {
-    // The key's position in the tree is determined by the bits of identity_hash.
-    // We use the path indices (provided by the prover) which correspond to
-    // the bits of identity_hash from least significant to most significant.
+    // Constrain path direction bits to match the canonical bit decomposition
+    // of identity_hash (LSB at depth 0 / leaf level, MSB at depth 255 / root).
+    // Without this constraint, a prover could supply arbitrary indices for an
+    // empty leaf while passing a sanctioned identity_hash.
+    let key_bits: [u1; 256] = identity_hash.to_le_bits();
 
     // Start from the empty leaf at the identity_hash position
     let mut current = EMPTY_LEAF_HASH;
@@ -163,6 +165,10 @@ fn smt_non_membership_root(
     for i in 0..SMT_DEPTH {
         let sibling = path[i];
         let go_right = indices[i];
+        assert(
+            go_right == (key_bits[i] == 1),
+            "merkle_indices must match identity_hash bits"
+        );
 
         // Hash the current node with its sibling
         // Direction: if go_right, current is right child (sibling is left)
@@ -200,15 +206,16 @@ fn test_nullifier_binding() {
 }
 
 #[test]
-fn test_empty_leaf_hash_is_nonzero() {
-    // EMPTY_LEAF_HASH must be non-zero to be a valid SMT empty slot marker
+fn test_empty_leaf_hash_matches_poseidon2() {
+    let computed = poseidon2::Poseidon2::hash([0, 0], 2);
+    assert(EMPTY_LEAF_HASH == computed);
     assert(EMPTY_LEAF_HASH != 0);
 }
 
 #[test]
 fn test_smt_root_changes_with_path() {
-    // Different sibling paths should produce different roots
-    let identity_hash: Field = 0x1111111111111111111111111111111111111111111111111111111111111111;
+    // Different sibling paths should produce different roots for the same key
+    let identity_hash: Field = 0;
 
     let path_a = [0; 256];
     let indices_a = [false; 256];
@@ -220,4 +227,14 @@ fn test_smt_root_changes_with_path() {
     let root_b = smt_non_membership_root(identity_hash, path_b, indices_b);
 
     assert(root_a != root_b);
+}
+
+#[test(should_fail)]
+fn test_mismatched_indices_rejected() {
+    // Prover must not be able to use all-false indices for a non-zero identity_hash
+    let identity_hash: Field = 1;
+    let path = [0; 256];
+    let wrong_indices = [false; 256];
+
+    let _ = smt_non_membership_root(identity_hash, path, wrong_indices);
 }
