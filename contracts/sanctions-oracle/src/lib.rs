@@ -84,6 +84,7 @@ pub struct SanctionsRoot {
 
 const EVT_ROOT_UPDATED: Symbol = symbol_short!("ROOTUPD");
 const EVT_SIGNER_ADDED: Symbol = symbol_short!("SIGNADD");
+const EVT_SIGNER_REMOVED: Symbol = symbol_short!("SIGNREM");
 const EVT_PAUSED: Symbol = symbol_short!("PAUSED");
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -106,6 +107,15 @@ impl SanctionsOracle {
         }
         if signers.len() > 10 {
             panic!("maximum 10 oracle signers");
+        }
+
+        // Reject duplicate signers at initialisation
+        for i in 0..signers.len() {
+            for j in (i + 1)..signers.len() {
+                if signers.get(i).unwrap() == signers.get(j).unwrap() {
+                    panic!("duplicate oracle signer");
+                }
+            }
         }
 
         env.storage().persistent().set(&DataKey::Admin, &admin);
@@ -151,11 +161,15 @@ impl SanctionsOracle {
         let mut agreement_count: u32 = 0;
 
         for signer_addr in signing_addresses.iter() {
-            // Verify this signer is registered
+            // Verify this signer is registered and has not already signed
             let mut found = false;
             for (i, registered) in signers.iter().enumerate() {
                 if registered == signer_addr {
-                    bitmask |= 1u32 << i;
+                    let bit = 1u32 << i;
+                    if (bitmask & bit) != 0 {
+                        panic!("duplicate oracle signer");
+                    }
+                    bitmask |= bit;
                     found = true;
                     break;
                 }
@@ -254,12 +268,56 @@ impl SanctionsOracle {
         if signers.len() >= 10 {
             panic!("maximum 10 oracle signers reached");
         }
+        for existing in signers.iter() {
+            if existing == new_signer {
+                panic!("signer already registered");
+            }
+        }
 
         signers.push_back(new_signer.clone());
         env.storage()
             .persistent()
             .set(&DataKey::OracleSigners, &signers);
+        env.storage()
+            .persistent()
+            .set(&DataKey::SignerCount, &signers.len());
         env.events().publish((EVT_SIGNER_ADDED,), new_signer);
+    }
+
+    /// Remove an oracle signer. Admin only.
+    /// Cannot reduce the signer set below SIGNATURE_THRESHOLD.
+    pub fn remove_signer(env: Env, signer: Address) {
+        Self::require_admin(&env);
+        let signers: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleSigners)
+            .expect("not initialised");
+
+        if signers.len() <= SIGNATURE_THRESHOLD {
+            panic!("cannot drop below threshold number of signers");
+        }
+
+        let mut updated = Vec::new(&env);
+        let mut found = false;
+        for existing in signers.iter() {
+            if existing == signer {
+                found = true;
+            } else {
+                updated.push_back(existing);
+            }
+        }
+        if !found {
+            panic!("signer not found");
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::OracleSigners, &updated);
+        env.storage()
+            .persistent()
+            .set(&DataKey::SignerCount, &updated.len());
+        env.events().publish((EVT_SIGNER_REMOVED,), signer);
     }
 
     /// Emergency pause. Admin only.
@@ -458,5 +516,78 @@ mod tests {
         assert!(client.is_paused());
         client.unpause();
         assert!(!client.is_paused());
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate oracle signer")]
+    fn test_duplicate_signer_in_update_root_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register_contract(None, SanctionsOracle);
+        let client = SanctionsOracleClient::new(&env, &cid);
+
+        let (admin, s1, s2, s3, s4, s5) = setup(&env);
+        let mut signers = Vec::new(&env);
+        signers.push_back(s1.clone());
+        signers.push_back(s2);
+        signers.push_back(s3);
+        signers.push_back(s4);
+        signers.push_back(s5);
+        client.init(&admin, &signers);
+
+        // Attempt to bypass 3-of-5 threshold by repeating s1 three times
+        let mut signing = Vec::new(&env);
+        signing.push_back(s1.clone());
+        signing.push_back(s1.clone());
+        signing.push_back(s1);
+        client.update_root(&root(&env, 9), &1u64, &signing);
+    }
+
+    #[test]
+    fn test_add_and_remove_signer() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register_contract(None, SanctionsOracle);
+        let client = SanctionsOracleClient::new(&env, &cid);
+
+        let (admin, s1, s2, s3, _s4, _s5) = setup(&env);
+        let mut signers = Vec::new(&env);
+        signers.push_back(s1.clone());
+        signers.push_back(s2);
+        signers.push_back(s3);
+        client.init(&admin, &signers);
+
+        let s6 = Address::generate(&env);
+        client.add_signer(&s6);
+        client.remove_signer(&s1);
+
+        // Verify s6 can now sign and s1 cannot
+        let mut signing = Vec::new(&env);
+        signing.push_back(s6);
+        signing.push_back(signers.get(1).unwrap());
+        signing.push_back(signers.get(2).unwrap());
+        let record = client.update_root(&root(&env, 10), &1u64, &signing);
+        assert_eq!(record.signer_agreement_count, 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot drop below threshold")]
+    fn test_remove_signer_below_threshold_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register_contract(None, SanctionsOracle);
+        let client = SanctionsOracleClient::new(&env, &cid);
+
+        let (admin, s1, s2, s3, _s4, _s5) = setup(&env);
+        let mut signers = Vec::new(&env);
+        signers.push_back(s1.clone());
+        signers.push_back(s2);
+        signers.push_back(s3);
+        client.init(&admin, &signers);
+
+        client.remove_signer(&s1);
     }
 }
