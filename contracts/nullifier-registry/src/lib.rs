@@ -254,8 +254,46 @@ mod tests {
         let consumer = Address::generate(&env);
         client.register_consumer(&consumer);
         client.deregister_consumer(&consumer);
+    }
 
-        // After deregistration, consume should panic
-        // (would need a separate should_panic test to verify)
+    #[test]
+    #[should_panic(expected = "caller is not a registered consumer")]
+    fn test_deregistered_consumer_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register(NullifierRegistry, ());
+        let client = NullifierRegistryClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let consumer = Address::generate(&env);
+        client.register_consumer(&consumer);
+        client.deregister_consumer(&consumer);
+
+        client.consume(&nul(&env, 4), &consumer);
+    }
+
+    #[test]
+    fn test_get_record_returns_consumption_metadata() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register(NullifierRegistry, ());
+        let client = NullifierRegistryClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let consumer = Address::generate(&env);
+        client.register_consumer(&consumer);
+
+        let nullifier = nul(&env, 5);
+        assert!(client.get_record(&nullifier).is_none());
+
+        let record = client.consume(&nullifier, &consumer);
+        let fetched = client.get_record(&nullifier).expect("record should exist");
+        assert_eq!(fetched.consumer, consumer);
+        assert_eq!(fetched.consumed_at_ledger, record.consumed_at_ledger);
+        assert_eq!(fetched.consumed_at_timestamp, record.consumed_at_timestamp);
     }
 }

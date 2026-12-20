@@ -245,20 +245,163 @@ impl NoirVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env};
+    use sanctions_oracle::{SanctionsOracle, SanctionsOracleClient};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger},
+        Address, Bytes, BytesN, Env, Vec,
+    };
 
     fn b32(env: &Env, seed: u8) -> BytesN<32> {
         BytesN::from_array(env, &[seed; 32])
     }
 
+    fn setup_oracle_and_verifier(
+        env: &Env,
+    ) -> (
+        SanctionsOracleClient<'_>,
+        NoirVerifierClient<'_>,
+        BytesN<32>,
+    ) {
+        let admin = Address::generate(env);
+        let s1 = Address::generate(env);
+        let s2 = Address::generate(env);
+        let s3 = Address::generate(env);
+
+        let oracle_id = env.register(SanctionsOracle, ());
+        let oracle = SanctionsOracleClient::new(env, &oracle_id);
+
+        let mut signers = Vec::new(env);
+        signers.push_back(s1.clone());
+        signers.push_back(s2.clone());
+        signers.push_back(s3.clone());
+        oracle.init(&admin, &signers);
+
+        let root = b32(env, 0xaa);
+        oracle.update_root(&root, &1u64, &signers);
+
+        let verifier_id = env.register(NoirVerifier, ());
+        let verifier = NoirVerifierClient::new(env, &verifier_id);
+        let vk = Bytes::from_slice(env, &[1u8; 64]);
+        verifier.init(&admin, &vk, &oracle_id);
+
+        (oracle, verifier, root)
+    }
+
     #[test]
-    fn test_proof_too_short_rejected() {
+    fn test_verify_proof_valid() {
         let env = Env::default();
         env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
 
-        // We only test the proof-size guard here without full oracle setup
-        let proof = Bytes::from_slice(&env, &[0u8; 100]); // too short
-        assert!(proof.len() < 512);
+        let (_oracle, verifier, root) = setup_oracle_and_verifier(&env);
+        let proof = Bytes::from_slice(&env, &[7u8; 512]);
+        let inputs = PublicInputs {
+            smt_root: root,
+            nullifier: b32(&env, 2),
+            context: b32(&env, 3),
+            expiry: 1_700_100_000,
+        };
+
+        assert_eq!(verifier.verify_proof(&proof, &inputs), VerificationResult::Valid);
+    }
+
+    #[test]
+    fn test_verify_proof_rejects_short_proof() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
+
+        let (_oracle, verifier, root) = setup_oracle_and_verifier(&env);
+        let short_proof = Bytes::from_slice(&env, &[0u8; 100]);
+        let inputs = PublicInputs {
+            smt_root: root,
+            nullifier: b32(&env, 2),
+            context: b32(&env, 3),
+            expiry: 1_700_100_000,
+        };
+
+        assert_eq!(
+            verifier.verify_proof(&short_proof, &inputs),
+            VerificationResult::InvalidProof
+        );
+    }
+
+    #[test]
+    fn test_verify_proof_rejects_paused_oracle() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
+
+        let (oracle, verifier, root) = setup_oracle_and_verifier(&env);
+        oracle.pause();
+
+        let proof = Bytes::from_slice(&env, &[7u8; 512]);
+        let inputs = PublicInputs {
+            smt_root: root,
+            nullifier: b32(&env, 2),
+            context: b32(&env, 3),
+            expiry: 1_700_100_000,
+        };
+
+        assert_eq!(
+            verifier.verify_proof(&proof, &inputs),
+            VerificationResult::OraclePaused
+        );
+    }
+
+    #[test]
+    fn test_verify_proof_rejects_mismatched_and_stale_root() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
+
+        let (_oracle, verifier, root) = setup_oracle_and_verifier(&env);
+        let proof = Bytes::from_slice(&env, &[7u8; 512]);
+
+        let wrong_root_inputs = PublicInputs {
+            smt_root: b32(&env, 0xbb),
+            nullifier: b32(&env, 2),
+            context: b32(&env, 3),
+            expiry: 1_700_100_000,
+        };
+        assert_eq!(
+            verifier.verify_proof(&proof, &wrong_root_inputs),
+            VerificationResult::StaleSMTRoot
+        );
+
+        // Advance ledger past 7-day freshness window
+        env.ledger().with_mut(|l| l.timestamp += 7 * 24 * 3600 + 1);
+        let stale_inputs = PublicInputs {
+            smt_root: root,
+            nullifier: b32(&env, 2),
+            context: b32(&env, 3),
+            expiry: 1_800_000_000,
+        };
+        assert_eq!(
+            verifier.verify_proof(&proof, &stale_inputs),
+            VerificationResult::StaleSMTRoot
+        );
+    }
+
+    #[test]
+    fn test_verify_proof_rejects_expired_proof() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
+
+        let (_oracle, verifier, root) = setup_oracle_and_verifier(&env);
+        let proof = Bytes::from_slice(&env, &[7u8; 512]);
+        let expired_inputs = PublicInputs {
+            smt_root: root,
+            nullifier: b32(&env, 2),
+            context: b32(&env, 3),
+            expiry: 1_699_999_999,
+        };
+
+        assert_eq!(
+            verifier.verify_proof(&proof, &expired_inputs),
+            VerificationResult::ExpiredProof
+        );
     }
 
     #[test]
@@ -273,9 +416,7 @@ mod tests {
         };
 
         // 32 + 32 + 32 + 8 = 104 bytes
-        let cid = env.register_contract(None, NoirVerifier);
-        // Serialisation is internal but we can verify the layout is correct
-        // by checking sizes. Full integration tests require a live oracle.
-        let _ = inputs;
+        let serialised = NoirVerifier::serialise_public_inputs(&env, &inputs);
+        assert_eq!(serialised.len(), 104);
     }
 }
