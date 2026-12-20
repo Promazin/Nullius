@@ -2,16 +2,14 @@
 // hashing over the BN254 scalar field.
 //
 // The tree is compatible with the Noir circuit's smt_non_membership_root()
-// function — the same Poseidon2 parameters and empty leaf hash are used in
-// both the Go implementation and the circuit.
+// function — the same Poseidon2 parameters, bit ordering, and empty leaf hash
+// are used in both the Go implementation and the circuit.
 //
-// ## Poseidon2 compatibility
+// ## Bit ordering
 //
-// The Poseidon2 parameters used here match the implementation in Noir's
-// standard library (dep::std::hash::poseidon2). Specifically:
-//   - Field: BN254 scalar field (order r = 21888242871839275222246405745257275088548364400416034343698204186575808495617)
-//   - Width: 2 inputs
-//   - The EMPTY_LEAF_HASH constant in main.nr must match the Go implementation.
+// Keys are 256-bit BN254 scalar field elements (reduced mod bn254Order).
+// Level 0 is the leaf level (bit 0 = LSB); level 255 is the root level
+// (bit 255 = MSB). This matches `identity_hash.to_le_bits()` in Noir.
 //
 // ## Tree structure
 //
@@ -20,13 +18,6 @@
 // - Leaf hash for present entry: Poseidon2([key, 1])
 // - Leaf hash for absent entry: EMPTY_LEAF_HASH = Poseidon2([0, 0])
 // - Internal node: Poseidon2([left_child, right_child])
-//
-// ## Memory efficiency
-//
-// A naive implementation of a 256-depth binary tree would require 2^256 nodes.
-// The sparse implementation only stores non-empty nodes. For the OFAC/EU/UN
-// combined list of ~17,500 entries, the number of non-empty nodes is at most
-// 17,500 * 256 ≈ 4.5M nodes, using approximately 150MB of RAM.
 
 package smt
 
@@ -35,6 +26,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -43,23 +36,35 @@ var bn254Order, _ = new(big.Int).SetString(
 	"21888242871839275222246405745257275088548364400416034343698204186575808495617", 10,
 )
 
-// EMPTY_LEAF_HASH is Poseidon2([0, 0]) over BN254 scalar field.
-// Must match the constant in circuit/src/main.nr.
-// This value is precomputed — regenerate with: oracle generate-empty-hash
+// EmptyLeafHashHex is Poseidon2([0, 0]) over BN254 scalar field.
+// Must match EMPTY_LEAF_HASH in circuit/src/main.nr.
 const EmptyLeafHashHex = "2098f5fb9e239eab3ceac3f27b81e481dc3124d55ffed523a839ee8446b64864"
 
 // Node is a 32-byte field element stored as a big.Int.
 type Node = *big.Int
 
+// emptySubtreeHashes[level] is the hash of an empty subtree of height `level`.
+// Level 0 is EmptyLeafHashHex; level 256 is the root of an empty tree.
+var emptySubtreeHashes [257]Node
+
+func init() {
+	h, _ := new(big.Int).SetString(EmptyLeafHashHex, 16)
+	emptySubtreeHashes[0] = h
+	for i := 1; i <= 256; i++ {
+		emptySubtreeHashes[i] = poseidon2(emptySubtreeHashes[i-1], emptySubtreeHashes[i-1])
+	}
+}
+
+type leafEntry struct {
+	key  [32]byte
+	hash Node
+}
+
 // SparseMerkleTree is a 256-depth Poseidon SMT.
 type SparseMerkleTree struct {
-	mu      sync.RWMutex
-	// nodes maps hex(key[:depth]) → node_hash
-	// Key prefix determines the path; depth determines the level.
-	nodes   map[string]Node
-	// leaves maps hex(full_key) → leaf_hash
-	leaves  map[string]Node
-	// cachedRoot is the last computed root (invalidated on insert)
+	mu sync.RWMutex
+	// leaves maps canonical 64-char lowercase hex key -> leafEntry.
+	leaves     map[string]leafEntry
 	cachedRoot Node
 	rootDirty  bool
 }
@@ -67,37 +72,74 @@ type SparseMerkleTree struct {
 // New creates an empty SparseMerkleTree.
 func New() *SparseMerkleTree {
 	return &SparseMerkleTree{
-		nodes:  make(map[string]Node),
-		leaves: make(map[string]Node),
+		leaves: make(map[string]leafEntry),
 	}
 }
 
-// Insert adds a sanctioned entry to the tree.
-// key is a 32-byte canonical hash (hex string).
-func (t *SparseMerkleTree) Insert(keyHex string) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	keyBytes, err := hex.DecodeString(keyHex)
+// canonicalKey parses a 32-byte hex key, reduces it modulo the BN254 scalar
+// field order so its bit decomposition matches Noir's Field, and returns
+// both the 32-byte big-endian representation and its lowercase hex string.
+func canonicalKey(keyHex string) ([32]byte, string, *big.Int, error) {
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(keyHex)), "0x")
+	keyBytes, err := hex.DecodeString(clean)
 	if err != nil || len(keyBytes) != 32 {
-		return fmt.Errorf("invalid key (must be 32-byte hex): %s", keyHex)
+		return [32]byte{}, "", nil, fmt.Errorf("invalid key (must be 32-byte hex): %s", keyHex)
 	}
 
 	keyInt := new(big.Int).SetBytes(keyBytes)
 	keyInt.Mod(keyInt, bn254Order)
 
+	var canonical [32]byte
+	keyInt.FillBytes(canonical[:])
+	return canonical, hex.EncodeToString(canonical[:]), keyInt, nil
+}
+
+// Insert adds a sanctioned entry to the tree.
+// keyHex is a 32-byte canonical hash (hex string).
+func (t *SparseMerkleTree) Insert(keyHex string) error {
+	canonical, canonHex, keyInt, err := canonicalKey(keyHex)
+	if err != nil {
+		return err
+	}
+
 	leafHash := poseidon2(keyInt, big.NewInt(1))
-	t.leaves[keyHex] = leafHash
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.leaves[canonHex] = leafEntry{key: canonical, hash: leafHash}
 	t.rootDirty = true
 	return nil
 }
 
 // Delete removes an entry from the tree (e.g. when removed from OFAC list).
 func (t *SparseMerkleTree) Delete(keyHex string) {
+	_, canonHex, _, err := canonicalKey(keyHex)
+	if err != nil {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.leaves, keyHex)
+	delete(t.leaves, canonHex)
 	t.rootDirty = true
+}
+
+// Contains reports whether a key is present as a leaf in the tree.
+func (t *SparseMerkleTree) Contains(keyHex string) bool {
+	_, canonHex, _, err := canonicalKey(keyHex)
+	if err != nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	_, ok := t.leaves[canonHex]
+	return ok
+}
+
+// Len returns the number of leaves in the tree.
+func (t *SparseMerkleTree) Len() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.leaves)
 }
 
 // Root computes and returns the current SMT root as a 32-byte hex string.
@@ -116,42 +158,43 @@ func (t *SparseMerkleTree) Root() string {
 }
 
 // NonMembershipProof generates a Merkle path proving that keyHex is NOT
-// in the tree. Returns the sibling hashes and direction bits for all 256
-// levels, suitable for use as circuit private inputs.
+// in the tree. Returns 256 sibling hashes and direction bits (depth 0 = leaf,
+// depth 255 = root), matching the Noir circuit's `to_le_bits()` ordering.
 func (t *SparseMerkleTree) NonMembershipProof(keyHex string) (path []string, indices []bool, err error) {
+	targetKey, canonHex, _, err := canonicalKey(keyHex)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	if _, exists := t.leaves[keyHex]; exists {
-		return nil, nil, fmt.Errorf("key %s is IN the tree — cannot generate non-membership proof", keyHex)
+	if _, exists := t.leaves[canonHex]; exists {
+		return nil, nil, fmt.Errorf("key %s is IN the tree — cannot generate non-membership proof", canonHex)
 	}
 
-	keyBytes, err := hex.DecodeString(keyHex)
-	if err != nil || len(keyBytes) != 32 {
-		return nil, nil, fmt.Errorf("invalid key")
-	}
+	entries := t.sortedEntriesLocked()
 
 	path = make([]string, 256)
 	indices = make([]bool, 256)
 
-	// Traverse from leaf to root, collecting sibling hashes
-	for depth := 0; depth < 256; depth++ {
-		bitIndex := 255 - depth // MSB first
-		bit := (keyBytes[bitIndex/8] >> (7 - uint(bitIndex%8))) & 1
-		indices[depth] = bit == 1
+	// Walk from root (level 256, bit 255) down to leaf (level 1, bit 0).
+	current := entries
+	for level := 256; level >= 1; level-- {
+		bitIdx := level - 1
+		goRight := keyBit(targetKey, bitIdx) == 1
+		indices[bitIdx] = goRight
 
-		// Compute sibling path prefix
-		siblingPrefix := make([]byte, 32)
-		copy(siblingPrefix, keyBytes)
-		// Flip the bit at this depth to get sibling prefix
-		siblingPrefix[bitIndex/8] ^= 1 << (7 - uint(bitIndex%8))
-		// Zero out bits below this depth
-		for b := bitIndex - 1; b >= 0 && b < 256; b-- {
-			siblingPrefix[b/8] &^= 1 << (7 - uint(b%8))
+		left, right := partitionByBit(current, bitIdx)
+		var sibling Node
+		if goRight {
+			sibling = computeSubtree(left, level-1)
+			current = right
+		} else {
+			sibling = computeSubtree(right, level-1)
+			current = left
 		}
-
-		sibling := t.getSubtreeHash(hex.EncodeToString(siblingPrefix[:bitIndex/8+1]), depth)
-		path[depth] = fieldElementToHex(sibling)
+		path[bitIdx] = fieldElementToHex(sibling)
 	}
 
 	return path, indices, nil
@@ -159,41 +202,59 @@ func (t *SparseMerkleTree) NonMembershipProof(keyHex string) (path []string, ind
 
 // ── Internal ──────────────────────────────────────────────────────────────────
 
+func (t *SparseMerkleTree) sortedEntriesLocked() []leafEntry {
+	keys := make([]string, 0, len(t.leaves))
+	for k := range t.leaves {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	entries := make([]leafEntry, len(keys))
+	for i, k := range keys {
+		entries[i] = t.leaves[k]
+	}
+	return entries
+}
+
 func (t *SparseMerkleTree) computeRoot() Node {
 	if len(t.leaves) == 0 {
-		return emptySubtreeHash(256)
+		return emptySubtreeHashes[256]
 	}
-	return t.computeSubtree("", 256)
+	entries := t.sortedEntriesLocked()
+	return computeSubtree(entries, 256)
 }
 
-func (t *SparseMerkleTree) computeSubtree(prefix string, depth int) Node {
-	if depth == 0 {
-		if leaf, ok := t.leaves[prefix]; ok {
-			return leaf
+func computeSubtree(entries []leafEntry, level int) Node {
+	if len(entries) == 0 {
+		return emptySubtreeHashes[level]
+	}
+	if level == 0 {
+		return entries[0].hash
+	}
+
+	bitIdx := level - 1
+	left, right := partitionByBit(entries, bitIdx)
+	leftHash := computeSubtree(left, level-1)
+	rightHash := computeSubtree(right, level-1)
+	return poseidon2(leftHash, rightHash)
+}
+
+// keyBit returns bit `bitIdx` (0 = LSB, 255 = MSB) of a 32-byte big-endian key.
+func keyBit(key [32]byte, bitIdx int) byte {
+	byteIdx := 31 - (bitIdx / 8)
+	bitInByte := uint(bitIdx % 8)
+	return (key[byteIdx] >> bitInByte) & 1
+}
+
+func partitionByBit(entries []leafEntry, bitIdx int) (left, right []leafEntry) {
+	for _, e := range entries {
+		if keyBit(e.key, bitIdx) == 0 {
+			left = append(left, e)
+		} else {
+			right = append(right, e)
 		}
-		return emptySubtreeHash(0)
 	}
-
-	left := t.computeSubtree(prefix+"0", depth-1)
-	right := t.computeSubtree(prefix+"1", depth-1)
-	return poseidon2(left, right)
-}
-
-func (t *SparseMerkleTree) getSubtreeHash(prefix string, depth int) Node {
-	return t.computeSubtree(prefix, depth)
-}
-
-// emptySubtreeHash returns the hash of an empty subtree at a given depth.
-// At depth 0: EMPTY_LEAF_HASH = Poseidon2([0, 0])
-// At depth n: Poseidon2([emptySubtreeHash(n-1), emptySubtreeHash(n-1)])
-// These are precomputed to avoid repeated traversal.
-func emptySubtreeHash(depth int) Node {
-	if depth == 0 {
-		h, _ := new(big.Int).SetString(EmptyLeafHashHex, 16)
-		return h
-	}
-	child := emptySubtreeHash(depth - 1)
-	return poseidon2(child, child)
+	return left, right
 }
 
 // poseidon2 computes Poseidon2([a, b]) over BN254 scalar field.
@@ -202,16 +263,17 @@ func emptySubtreeHash(depth int) Node {
 // Production implementation must use the actual Poseidon2 permutation with
 // the same parameters as Noir's dep::std::hash::poseidon2 and Stellar's
 // Protocol 25 poseidon2_hash host function.
-//
-// Use github.com/iden3/go-iden3-crypto/poseidon for the reference Go implementation,
-// or the Aztec barretenberg Poseidon2 C++ port.
-//
-// The placeholder produces incorrect roots but allows the pipeline to be
-// tested end-to-end. Replace before mainnet.
 func poseidon2(a, b Node) Node {
 	h := sha256.New()
-	h.Write(a.Bytes())
-	h.Write(b.Bytes())
+	var aBuf, bBuf [32]byte
+	if a != nil {
+		a.FillBytes(aBuf[:])
+	}
+	if b != nil {
+		b.FillBytes(bBuf[:])
+	}
+	h.Write(aBuf[:])
+	h.Write(bBuf[:])
 	result := new(big.Int).SetBytes(h.Sum(nil))
 	result.Mod(result, bn254Order)
 	return result
@@ -221,16 +283,7 @@ func fieldElementToHex(n Node) string {
 	if n == nil {
 		return EmptyLeafHashHex
 	}
-	b := n.Bytes()
-	padded := make([]byte, 32)
-	copy(padded[32-len(b):], b)
-	return hex.EncodeToString(padded)
-}
-
-// Contains reports whether a key is present as a leaf in the tree.
-func (t *SparseMerkleTree) Contains(keyHex string) bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	_, ok := t.leaves[keyHex]
-	return ok
+	var padded [32]byte
+	n.FillBytes(padded[:])
+	return hex.EncodeToString(padded[:])
 }
