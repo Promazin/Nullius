@@ -30,9 +30,12 @@
 package prover
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -69,6 +72,7 @@ type ProofResponse struct {
 
 // Server handles proof requests.
 type Server struct {
+	mu          sync.RWMutex
 	log         *zap.Logger
 	tree        *smt.SparseMerkleTree
 	listVersion uint64
@@ -86,14 +90,21 @@ func (s *Server) HandleProve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.IdentityHash) != 64 {
+	req.IdentityHash = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.IdentityHash)), "0x")
+	decoded, err := hex.DecodeString(req.IdentityHash)
+	if err != nil || len(decoded) != 32 {
 		http.Error(w, `{"error":"identityHash must be 64-character hex string"}`, http.StatusBadRequest)
 		return
 	}
 
+	s.mu.RLock()
+	tree := s.tree
+	listVersion := s.listVersion
+	s.mu.RUnlock()
+
 	// Check if identity is on the list
 	// (The SMT only contains entries that ARE on the list)
-	isOnList := s.tree.Contains(req.IdentityHash)
+	isOnList := tree.Contains(req.IdentityHash)
 
 	if isOnList {
 		s.log.Info("proof request for sanctioned identity rejected",
@@ -104,20 +115,20 @@ func (s *Server) HandleProve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate non-membership proof
-	path, indices, err := s.tree.NonMembershipProof(req.IdentityHash)
+	path, indices, err := tree.NonMembershipProof(req.IdentityHash)
 	if err != nil {
 		s.log.Error("proof generation failed", zap.Error(err))
 		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
 		return
 	}
 
-	root := s.tree.Root()
+	root := tree.Root()
 	expiry := proofExpiry()
 
 	s.log.Info("non-membership proof generated",
 		zap.String("identityHash", req.IdentityHash[:8]+"..."),
 		zap.String("root", root[:16]+"..."),
-		zap.Uint64("version", s.listVersion),
+		zap.Uint64("version", listVersion),
 	)
 
 	writeJSON(w, http.StatusOK, ProofResponse{
@@ -125,13 +136,15 @@ func (s *Server) HandleProve(w http.ResponseWriter, r *http.Request) {
 		MerklePath:        path,
 		MerkleIndices:     indices,
 		SMTRoot:           root,
-		ListVersion:       s.listVersion,
+		ListVersion:       listVersion,
 		RecommendedExpiry: expiry,
 	})
 }
 
 // UpdateTree hot-swaps the tree and version after a new root is published.
 func (s *Server) UpdateTree(tree *smt.SparseMerkleTree, version uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.tree = tree
 	s.listVersion = version
 }
@@ -139,9 +152,14 @@ func (s *Server) UpdateTree(tree *smt.SparseMerkleTree, version uint64) {
 // HandleRoot handles GET /root — returns the current SMT root and version.
 // This is a public endpoint used by consumer contracts to verify freshness.
 func (s *Server) HandleRoot(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	tree := s.tree
+	listVersion := s.listVersion
+	s.mu.RUnlock()
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"root":        s.tree.Root(),
-		"listVersion": s.listVersion,
+		"root":        tree.Root(),
+		"listVersion": listVersion,
 	})
 }
 

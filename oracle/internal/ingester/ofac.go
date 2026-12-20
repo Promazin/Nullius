@@ -138,8 +138,23 @@ func (ing *Ingester) fetch(ctx context.Context) {
 		ing.log.Info("OFAC SDN fetched", zap.Int("entries", len(ofac)))
 	}
 
-	// EU and UN ingestion follows the same pattern — omitted for brevity
-	// but structurally identical. See internal/ingester/eu.go and un.go.
+	eu, err := ing.fetchEU(ctx)
+	if err != nil {
+		ing.log.Error("EU list fetch failed", zap.Error(err))
+	} else {
+		allEntries = append(allEntries, eu...)
+		ing.log.Info("EU consolidated list fetched", zap.Int("entries", len(eu)))
+	}
+
+	un, err := ing.fetchUN(ctx)
+	if err != nil {
+		ing.log.Error("UN list fetch failed", zap.Error(err))
+	} else {
+		allEntries = append(allEntries, un...)
+		ing.log.Info("UN consolidated list fetched", zap.Int("entries", len(un)))
+	}
+
+	allEntries = deduplicateEntries(allEntries)
 
 	if len(allEntries) > 0 {
 		select {
@@ -215,9 +230,7 @@ func normaliseName(name string) string {
 	var b strings.Builder
 	prevSpace := true
 	for _, r := range strings.ToUpper(name) {
-		if unicode.IsLetter(r) {
-			// In production: apply Unicode NFKD normalisation + diacritic stripping
-			// using golang.org/x/text/unicode/norm and golang.org/x/text/transform
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
 			prevSpace = false
 		} else if unicode.IsSpace(r) && !prevSpace {

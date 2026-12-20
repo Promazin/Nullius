@@ -87,8 +87,7 @@ func main() {
 			// See oracle/internal/stellar/client.go (to be implemented)
 
 			// Hot-swap tree for proof serving
-			*tree = *newTree
-			proverServer.UpdateTree(tree, currentListVersion)
+			proverServer.UpdateTree(newTree, currentListVersion)
 		}
 	}()
 
