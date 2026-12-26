@@ -192,7 +192,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, NullifierRegistry);
+        let cid = env.register(NullifierRegistry, ());
         let client = NullifierRegistryClient::new(&env, &cid);
         let admin = Address::generate(&env);
         client.init(&admin);
@@ -213,7 +213,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, NullifierRegistry);
+        let cid = env.register(NullifierRegistry, ());
         let client = NullifierRegistryClient::new(&env, &cid);
         let admin = Address::generate(&env);
         client.init(&admin);
@@ -232,7 +232,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, NullifierRegistry);
+        let cid = env.register(NullifierRegistry, ());
         let client = NullifierRegistryClient::new(&env, &cid);
         let admin = Address::generate(&env);
         client.init(&admin);
@@ -246,7 +246,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, NullifierRegistry);
+        let cid = env.register(NullifierRegistry, ());
         let client = NullifierRegistryClient::new(&env, &cid);
         let admin = Address::generate(&env);
         client.init(&admin);

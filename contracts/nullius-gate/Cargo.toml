@@ -1,0 +1,21 @@
+[package]
+name = "nullius-gate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+noir-verifier = { path = "../noir-verifier", features = ["testutils"] }
+nullifier-registry = { path = "../nullifier-registry", features = ["testutils"] }
+sanctions-oracle = { path = "../sanctions-oracle", features = ["testutils"] }
+issuer-registry = { path = "../issuer-registry", features = ["testutils"] }
+
+[features]
+testutils = ["soroban-sdk/testutils"]

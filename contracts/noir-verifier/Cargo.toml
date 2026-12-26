@@ -9,10 +9,12 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 soroban-sdk = { workspace = true }
-sanctions-oracle = { path = "../sanctions-oracle" }
+ultrahonk_soroban_verifier = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+sanctions-oracle = { path = "../sanctions-oracle", features = ["testutils"] }
+issuer-registry = { path = "../issuer-registry", features = ["testutils"] }
 
 [features]
 testutils = ["soroban-sdk/testutils"]

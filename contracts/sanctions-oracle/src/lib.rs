@@ -394,7 +394,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, s4, s5) = setup(&env);
@@ -422,7 +422,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, s4, s5) = setup(&env);
@@ -454,7 +454,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, s4, s5) = setup(&env);
@@ -479,7 +479,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, s4, s5) = setup(&env);
@@ -503,7 +503,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, s4, s5) = setup(&env);
@@ -524,7 +524,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, s4, s5) = setup(&env);
@@ -549,7 +549,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, _s4, _s5) = setup(&env);
@@ -578,7 +578,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let cid = env.register_contract(None, SanctionsOracle);
+        let cid = env.register(SanctionsOracle, ());
         let client = SanctionsOracleClient::new(&env, &cid);
 
         let (admin, s1, s2, s3, _s4, _s5) = setup(&env);

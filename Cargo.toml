@@ -2,12 +2,15 @@
 resolver = "2"
 members = [
     "contracts/sanctions-oracle",
-    "contracts/noir-verifier",
+    "contracts/issuer-registry",
     "contracts/nullifier-registry",
+    "contracts/noir-verifier",
+    "contracts/nullius-gate",
 ]
 
 [workspace.dependencies]
-soroban-sdk = { version = "22.0.0", features = ["testutils"] }
+soroban-sdk = { version = "30.0.0", default-features = false }
+ultrahonk_soroban_verifier = { git = "https://github.com/NethermindEth/rs-soroban-ultrahonk", branch = "main" }
 
 [profile.release]
 opt-level = "z"
