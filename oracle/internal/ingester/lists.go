@@ -48,29 +48,20 @@ func parseEUXML(body []byte) ([]CanonicalEntry, error) {
 
 	entries := make([]CanonicalEntry, 0, len(list.Entities))
 	for _, e := range list.Entities {
-		if len(e.Names) == 0 {
-			continue
-		}
-		rawName := e.Names[0].WholeName
-		for _, n := range e.Names {
-			if n.Strong == "true" && n.WholeName != "" {
-				rawName = n.WholeName
-				break
-			}
-		}
-		normName := normaliseName(rawName)
-		if normName == "" {
-			continue
-		}
-
 		primaryID := selectEUID(e.IDs)
-		entries = append(entries, CanonicalEntry{
-			ListSource:        "EU_CONSOLIDATED",
-			SourceID:          e.LogicalID,
-			NormalisedName:    normName,
-			PrimaryIdentifier: primaryID,
-			CanonicalHash:     computeCanonicalHash(normName, primaryID),
-		})
+		for _, n := range e.Names {
+			normName := NormaliseName(n.WholeName)
+			if normName == "" {
+				continue
+			}
+			entries = append(entries, CanonicalEntry{
+				ListSource:        "EU_CONSOLIDATED",
+				SourceID:          e.LogicalID,
+				NormalisedName:    normName,
+				PrimaryIdentifier: primaryID,
+				CanonicalHash:     ComputeCanonicalHash(n.WholeName, primaryID),
+			})
+		}
 	}
 	return entries, nil
 }
@@ -140,7 +131,7 @@ func parseUNXML(body []byte) ([]CanonicalEntry, error) {
 	entries := make([]CanonicalEntry, 0, len(list.Individuals)+len(list.Entities))
 	for _, ind := range list.Individuals {
 		full := strings.TrimSpace(strings.Join([]string{ind.FirstName, ind.SecondName, ind.ThirdName}, " "))
-		normName := normaliseName(full)
+		normName := NormaliseName(full)
 		if normName == "" {
 			continue
 		}
@@ -150,11 +141,11 @@ func parseUNXML(body []byte) ([]CanonicalEntry, error) {
 			SourceID:          ind.DataID,
 			NormalisedName:    normName,
 			PrimaryIdentifier: primaryID,
-			CanonicalHash:     computeCanonicalHash(normName, primaryID),
+			CanonicalHash:     ComputeCanonicalHash(full, primaryID),
 		})
 	}
 	for _, ent := range list.Entities {
-		normName := normaliseName(ent.FirstName)
+		normName := NormaliseName(ent.FirstName)
 		if normName == "" {
 			continue
 		}
@@ -163,7 +154,7 @@ func parseUNXML(body []byte) ([]CanonicalEntry, error) {
 			SourceID:          ent.DataID,
 			NormalisedName:    normName,
 			PrimaryIdentifier: "",
-			CanonicalHash:     computeCanonicalHash(normName, ""),
+			CanonicalHash:     ComputeCanonicalHash(ent.FirstName, ""),
 		})
 	}
 	return entries, nil

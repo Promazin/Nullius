@@ -1,23 +1,11 @@
-// Package publisher coordinates the 3-of-5 multi-sig oracle root update process.
-//
-// When the SMT builder produces a new root, the publisher:
-//   1. Broadcasts the proposed root to all 5 oracle signers via HTTPS.
-//   2. Each signer independently verifies the root by running their own
-//      SMT computation and comparing results.
-//   3. Signers that agree respond with an Ed25519 signature over:
-//      SHA-256(new_root || list_version || timestamp)
-//   4. Once 3 matching signatures are collected (threshold), the publisher
-//      submits the root update to the SanctionsOracle Soroban contract.
-//
-// Signer communication uses mutual TLS — each signer has a certificate
-// issued by the Nullius oracle CA. This prevents man-in-the-middle attacks
-// on the signer coordination channel.
-
+// Package publisher coordinates the 3-of-5 multi-sig oracle root update process
+// and implements the committee signer endpoint (POST /sign).
 package publisher
 
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,44 +15,35 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/promazin/nullius/oracle/internal/smt"
+	"github.com/promazin/nullius/oracle/internal/stellar"
 )
 
-// SignerConfig holds connection info for one oracle committee member.
 type SignerConfig struct {
-	// URL of the signer's signing endpoint.
-	URL string
-	// Expected Stellar public key of this signer (for on-chain verification).
-	StellarAddress string
-	// CertificateFingerprint for mTLS pinning.
+	URL                    string
+	StellarAddress         string
 	CertificateFingerprint string
 }
 
-// RootProposal is sent to each oracle signer for approval.
 type RootProposal struct {
-	NewRoot     string `json:"newRoot"`
-	ListVersion uint64 `json:"listVersion"`
-	ProposedAt  int64  `json:"proposedAt"`
-	// SHA-256(newRoot || listVersion_be8 || proposedAt_be8)
+	NewRoot      string `json:"newRoot"`
+	ListVersion  uint64 `json:"listVersion"`
+	ProposedAt   int64  `json:"proposedAt"`
 	ProposalHash string `json:"proposalHash"`
 }
 
-// SignerResponse is returned by an oracle signer.
 type SignerResponse struct {
-	Agreed       bool   `json:"agreed"`
-	// Ed25519 signature over ProposalHash, encoded as hex.
-	// Empty if Agreed == false.
-	SignatureHex string `json:"signatureHex"`
-	// The signer's Stellar keypair address (for contract verification).
+	Agreed        bool   `json:"agreed"`
+	SignatureHex  string `json:"signatureHex"`
 	SignerAddress string `json:"signerAddress"`
-	// Independent root computed by this signer (for consistency check).
-	ComputedRoot string `json:"computedRoot"`
+	ComputedRoot  string `json:"computedRoot"`
 }
 
-// Publisher coordinates the multi-sig root update.
 type Publisher struct {
-	log     *zap.Logger
-	signers []SignerConfig
-	http    *http.Client
+	log       *zap.Logger
+	signers   []SignerConfig
+	http      *http.Client
 	threshold int
 }
 
@@ -77,12 +56,10 @@ func New(log *zap.Logger, signers []SignerConfig, threshold int) *Publisher {
 	}
 }
 
-// ProposeRoot broadcasts a new root to all signers and collects signatures.
-// Returns the list of signer addresses that agreed (for on-chain submission)
-// and an error if fewer than threshold signers agreed.
 func (p *Publisher) ProposeRoot(ctx context.Context, newRoot string, listVersion uint64) ([]string, error) {
 	now := time.Now().UTC().Unix()
 	proposalHash := computeProposalHash(newRoot, listVersion, now)
+	proposalHashBytes, _ := hex.DecodeString(proposalHash)
 
 	proposal := RootProposal{
 		NewRoot:      newRoot,
@@ -90,12 +67,6 @@ func (p *Publisher) ProposeRoot(ctx context.Context, newRoot string, listVersion
 		ProposedAt:   now,
 		ProposalHash: proposalHash,
 	}
-
-	p.log.Info("broadcasting root proposal to oracle committee",
-		zap.String("root", newRoot[:16]+"..."),
-		zap.Uint64("version", listVersion),
-		zap.Int("signers", len(p.signers)),
-	)
 
 	type result struct {
 		resp SignerResponse
@@ -120,37 +91,35 @@ func (p *Publisher) ProposeRoot(ctx context.Context, newRoot string, listVersion
 
 	var agreedAddresses []string
 	var disagreements []string
+	seen := make(map[string]struct{})
 
 	for r := range results {
 		if r.err != nil {
-			p.log.Warn("signer request failed",
-				zap.Int("signerIndex", r.idx),
-				zap.Error(r.err),
-			)
+			p.log.Warn("signer request failed", zap.Int("signerIndex", r.idx), zap.Error(r.err))
 			continue
 		}
 		if !r.resp.Agreed {
-			p.log.Warn("signer disagreed",
-				zap.Int("signerIndex", r.idx),
-				zap.String("signerRoot", r.resp.ComputedRoot),
-				zap.String("proposedRoot", newRoot),
-			)
 			disagreements = append(disagreements, r.resp.SignerAddress)
 			continue
 		}
 		if r.resp.ComputedRoot != newRoot {
-			p.log.Error("signer root mismatch — possible data inconsistency",
-				zap.Int("signerIndex", r.idx),
-				zap.String("signerRoot", r.resp.ComputedRoot),
-				zap.String("proposedRoot", newRoot),
-			)
+			p.log.Error("signer root mismatch", zap.Int("signerIndex", r.idx))
 			continue
 		}
+		expectedAddr := p.signers[r.idx].StellarAddress
+		if expectedAddr != "" && r.resp.SignerAddress != expectedAddr {
+			p.log.Error("signer address mismatch", zap.Int("signerIndex", r.idx))
+			continue
+		}
+		if !verifySignerEd25519(r.resp.SignerAddress, proposalHashBytes, r.resp.SignatureHex) {
+			p.log.Error("invalid Ed25519 signature from signer", zap.Int("signerIndex", r.idx))
+			continue
+		}
+		if _, dup := seen[r.resp.SignerAddress]; dup {
+			continue
+		}
+		seen[r.resp.SignerAddress] = struct{}{}
 		agreedAddresses = append(agreedAddresses, r.resp.SignerAddress)
-		p.log.Info("signer agreed",
-			zap.Int("signerIndex", r.idx),
-			zap.String("address", r.resp.SignerAddress),
-		)
 	}
 
 	if len(agreedAddresses) < p.threshold {
@@ -161,6 +130,18 @@ func (p *Publisher) ProposeRoot(ctx context.Context, newRoot string, listVersion
 	}
 
 	return agreedAddresses[:p.threshold], nil
+}
+
+func verifySignerEd25519(stellarAddr string, msg []byte, sigHex string) bool {
+	pubBytes, err := stellar.DecodeStrKey(stellar.VersionByteAccountID, stellarAddr)
+	if err != nil {
+		return false
+	}
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(ed25519.PublicKey(pubBytes[:]), msg, sig)
 }
 
 func (p *Publisher) requestSignature(
@@ -193,7 +174,6 @@ func (p *Publisher) requestSignature(
 	if err := json.NewDecoder(resp.Body).Decode(&sigResp); err != nil {
 		return SignerResponse{}, fmt.Errorf("decoding signer response: %w", err)
 	}
-
 	return sigResp, nil
 }
 
@@ -214,4 +194,67 @@ func computeProposalHash(root string, version uint64, timestamp int64) string {
 	}
 	h.Write(tb[:])
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ── SignerServer (--mode=signer) ─────────────────────────────────────────────
+
+type SignerServer struct {
+	mu            sync.RWMutex
+	log           *zap.Logger
+	tree          *smt.SparseMerkleTree
+	privKey       ed25519.PrivateKey
+	signerAddress string
+}
+
+func NewSignerServer(log *zap.Logger, tree *smt.SparseMerkleTree, seed [32]byte) *SignerServer {
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	var pub [32]byte
+	copy(pub[:], priv.Public().(ed25519.PublicKey))
+	return &SignerServer{
+		log:           log,
+		tree:          tree,
+		privKey:       priv,
+		signerAddress: stellar.EncodeStrKey(stellar.VersionByteAccountID, pub),
+	}
+}
+
+func (s *SignerServer) Address() string {
+	return s.signerAddress
+}
+
+func (s *SignerServer) UpdateTree(tree *smt.SparseMerkleTree) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tree = tree
+}
+
+func (s *SignerServer) HandleSign(w http.ResponseWriter, r *http.Request) {
+	var proposal RootProposal
+	if err := json.NewDecoder(r.Body).Decode(&proposal); err != nil {
+		http.Error(w, `{"error":"invalid proposal"}`, http.StatusBadRequest)
+		return
+	}
+	expectedHash := computeProposalHash(proposal.NewRoot, proposal.ListVersion, proposal.ProposedAt)
+	if proposal.ProposalHash != expectedHash {
+		http.Error(w, `{"error":"proposalHash mismatch"}`, http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	computedRoot := s.tree.Root()
+	s.mu.RUnlock()
+
+	resp := SignerResponse{
+		Agreed:        computedRoot == proposal.NewRoot,
+		SignerAddress: s.signerAddress,
+		ComputedRoot:  computedRoot,
+	}
+	if resp.Agreed {
+		hashBytes, _ := hex.DecodeString(proposal.ProposalHash)
+		sig := ed25519.Sign(s.privKey, hashBytes)
+		resp.SignatureHex = hex.EncodeToString(sig)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }

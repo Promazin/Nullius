@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -194,10 +195,9 @@ func (ing *Ingester) fetchOFAC(ctx context.Context) ([]CanonicalEntry, error) {
 		return nil, fmt.Errorf("parsing XML: %w", err)
 	}
 
-	entries := make([]CanonicalEntry, 0, len(list.SDNEntries))
+	entries := make([]CanonicalEntry, 0, len(list.SDNEntries)*2)
 	for _, e := range list.SDNEntries {
-		entry := canonicaliseOFAC(e)
-		entries = append(entries, entry)
+		entries = append(entries, canonicaliseOFAC(e)...)
 	}
 
 	return entries, nil
@@ -205,51 +205,86 @@ func (ing *Ingester) fetchOFAC(ctx context.Context) ([]CanonicalEntry, error) {
 
 // ── Canonicalisation ──────────────────────────────────────────────────────────
 
-func canonicaliseOFAC(e ofacEntry) CanonicalEntry {
-	fullName := strings.TrimSpace(e.LastName + " " + e.FirstName)
-	normName := normaliseName(fullName)
-
-	// Choose the most stable identifier available
+func canonicaliseOFAC(e ofacEntry) []CanonicalEntry {
 	primaryID := selectPrimaryID(e.IDs)
+	var out []CanonicalEntry
 
-	return CanonicalEntry{
-		ListSource:        "OFAC_SDN",
-		SourceID:          e.UID,
-		NormalisedName:    normName,
-		PrimaryIdentifier: primaryID,
-		CanonicalHash:     computeCanonicalHash(normName, primaryID),
+	addName := func(raw string) {
+		normName := NormaliseName(raw)
+		if normName == "" {
+			return
+		}
+		out = append(out, CanonicalEntry{
+			ListSource:        "OFAC_SDN",
+			SourceID:          e.UID,
+			NormalisedName:    normName,
+			PrimaryIdentifier: primaryID,
+			CanonicalHash:     ComputeCanonicalHash(raw, primaryID),
+		})
 	}
+
+	addName(strings.TrimSpace(e.LastName + " " + e.FirstName))
+	for _, aka := range e.AKAs {
+		addName(strings.TrimSpace(aka.LastName + " " + aka.FirstName))
+	}
+	return out
 }
 
-// normaliseName converts a name to uppercase ASCII, removes diacritics,
-// collapses whitespace, and removes punctuation.
-// This ensures consistent hashing regardless of encoding variations in
-// the source lists (e.g. "Müller" and "Mueller" normalise differently —
-// the oracle applies a deterministic transliteration table).
-func normaliseName(name string) string {
+var translitTable = map[rune]string{
+	'À': "A", 'Á': "A", 'Â': "A", 'Ã': "A", 'Ä': "A", 'Å': "A", 'Ā': "A", 'Ă': "A", 'Ą': "A", 'Æ': "AE",
+	'Ç': "C", 'Ć': "C", 'Ĉ': "C", 'Ċ': "C", 'Č': "C",
+	'Ð': "D", 'Ď': "D", 'Đ': "D",
+	'È': "E", 'É': "E", 'Ê': "E", 'Ë': "E", 'Ē': "E", 'Ĕ': "E", 'Ė': "E", 'Ę': "E", 'Ě': "E",
+	'Ĝ': "G", 'Ğ': "G", 'Ġ': "G", 'Ģ': "G",
+	'Ĥ': "H", 'Ħ': "H",
+	'Ì': "I", 'Í': "I", 'Î': "I", 'Ï': "I", 'Ĩ': "I", 'Ī': "I", 'Ĭ': "I", 'Į': "I", 'İ': "I",
+	'Ĵ': "J", 'Ķ': "K",
+	'Ĺ': "L", 'Ļ': "L", 'Ľ': "L", 'Ŀ': "L", 'Ł': "L",
+	'Ñ': "N", 'Ń': "N", 'Ņ': "N", 'Ň': "N", 'Ŋ': "N",
+	'Ò': "O", 'Ó': "O", 'Ô': "O", 'Õ': "O", 'Ö': "O", 'Ø': "O", 'Ō': "O", 'Ŏ': "O", 'Ő': "O", 'Œ': "OE",
+	'Ŕ': "R", 'Ŗ': "R", 'Ř': "R",
+	'Ś': "S", 'Ŝ': "S", 'Ş': "S", 'Š': "S", 'ß': "SS", 'ẞ': "SS",
+	'Ţ': "T", 'Ť': "T", 'Ŧ': "T",
+	'Ù': "U", 'Ú': "U", 'Û': "U", 'Ü': "U", 'Ũ': "U", 'Ū': "U", 'Ŭ': "U", 'Ů': "U", 'Ű': "U", 'Ų': "U",
+	'Ŵ': "W", 'Ý': "Y", 'Ŷ': "Y", 'Ÿ': "Y",
+	'Ź': "Z", 'Ż': "Z", 'Ž': "Z",
+}
+
+// NormaliseName transliterates Latin diacritics to uppercase ASCII, removes
+// punctuation, and sorts whitespace-separated tokens so "DOE JOHN" (OFAC)
+// and "JOHN DOE" (EU/UN) produce identical canonical names.
+func NormaliseName(name string) string {
 	var b strings.Builder
 	prevSpace := true
 	for _, r := range strings.ToUpper(name) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		if rep, ok := translitTable[r]; ok {
+			b.WriteString(rep)
+			prevSpace = false
+		} else if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
 			b.WriteRune(r)
 			prevSpace = false
-		} else if unicode.IsSpace(r) && !prevSpace {
+		} else if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			prevSpace = false
+		} else if !prevSpace {
 			b.WriteRune(' ')
 			prevSpace = true
 		}
 	}
-	return strings.TrimSpace(b.String())
+	tokens := strings.Fields(b.String())
+	sort.Strings(tokens)
+	return strings.Join(tokens, " ")
 }
 
 // selectPrimaryID picks the most stable identifier from an OFAC ID list.
 // Priority: Passport > National ID > Tax ID > Entity registration.
 func selectPrimaryID(ids []ofacID) string {
 	priority := map[string]int{
-		"Passport":                1,
-		"National ID No.":         2,
-		"SSN":                     3,
-		"Tax ID No.":              4,
-		"Registration Number":     5,
+		"Passport":                            1,
+		"National ID No.":                     2,
+		"SSN":                                 3,
+		"Tax ID No.":                          4,
+		"Registration Number":                 5,
 		"Certificate of Incorporation Number": 6,
 	}
 
@@ -258,24 +293,21 @@ func selectPrimaryID(ids []ofacID) string {
 	for _, id := range ids {
 		p, ok := priority[id.IDType]
 		if ok && p < bestPriority && id.IDNumber != "" {
-			best = id.IDNumber
+			best = strings.ToUpper(strings.TrimSpace(id.IDNumber))
 			bestPriority = p
 		}
 	}
 	return best
 }
 
-// computeCanonicalHash computes SHA-256(normalised_name || primary_identifier).
-// This is the value inserted as a leaf in the Poseidon SMT.
-//
-// Note: the SMT itself uses Poseidon for internal node hashing. The leaf
-// value is the SHA-256 canonical hash treated as a 256-bit field element.
-// When building the SMT, the Go oracle converts this to a BN254 field element
-// by reducing modulo the BN254 scalar field order.
-func computeCanonicalHash(normName, primaryID string) string {
+// ComputeCanonicalHash computes SHA-256(NormaliseName(name) || "|" || normaliseID(primaryID)).
+// Shared by both the sanctions ingester and the SEP-12 credential issuer adapter.
+func ComputeCanonicalHash(fullName, primaryID string) string {
+	normName := NormaliseName(fullName)
+	normID := strings.ToUpper(strings.TrimSpace(primaryID))
 	h := sha256.New()
 	h.Write([]byte(normName))
 	h.Write([]byte("|"))
-	h.Write([]byte(primaryID))
+	h.Write([]byte(normID))
 	return hex.EncodeToString(h.Sum(nil))
 }
