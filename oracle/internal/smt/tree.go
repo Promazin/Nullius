@@ -22,7 +22,6 @@
 package smt
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -38,7 +37,7 @@ var bn254Order, _ = new(big.Int).SetString(
 
 // EmptyLeafHashHex is Poseidon2([0, 0]) over BN254 scalar field.
 // Must match EMPTY_LEAF_HASH in circuit/src/main.nr.
-const EmptyLeafHashHex = "2098f5fb9e239eab3ceac3f27b81e481dc3124d55ffed523a839ee8446b64864"
+var EmptyLeafHashHex string
 
 // Node is a 32-byte field element stored as a big.Int.
 type Node = *big.Int
@@ -48,8 +47,10 @@ type Node = *big.Int
 var emptySubtreeHashes [257]Node
 
 func init() {
-	h, _ := new(big.Int).SetString(EmptyLeafHashHex, 16)
+	initPoseidon2Constants()
+	h := Poseidon2Hash2(big.NewInt(0), big.NewInt(0))
 	emptySubtreeHashes[0] = h
+	EmptyLeafHashHex = fieldElementToHex(h)
 	for i := 1; i <= 256; i++ {
 		emptySubtreeHashes[i] = poseidon2(emptySubtreeHashes[i-1], emptySubtreeHashes[i-1])
 	}
@@ -257,26 +258,16 @@ func partitionByBit(entries []leafEntry, bitIdx int) (left, right []leafEntry) {
 	return left, right
 }
 
-// poseidon2 computes Poseidon2([a, b]) over BN254 scalar field.
-//
-// IMPORTANT: This is a simplified placeholder using SHA-256 as a stand-in.
-// Production implementation must use the actual Poseidon2 permutation with
-// the same parameters as Noir's dep::std::hash::poseidon2 and Stellar's
-// Protocol 25 poseidon2_hash host function.
+// poseidon2 computes Poseidon2([a, b]) over BN254 scalar field,
+// matching Noir v1.0.0's Poseidon2 sponge construction.
 func poseidon2(a, b Node) Node {
-	h := sha256.New()
-	var aBuf, bBuf [32]byte
-	if a != nil {
-		a.FillBytes(aBuf[:])
+	if a == nil {
+		a = new(big.Int)
 	}
-	if b != nil {
-		b.FillBytes(bBuf[:])
+	if b == nil {
+		b = new(big.Int)
 	}
-	h.Write(aBuf[:])
-	h.Write(bBuf[:])
-	result := new(big.Int).SetBytes(h.Sum(nil))
-	result.Mod(result, bn254Order)
-	return result
+	return Poseidon2Hash2(a, b)
 }
 
 func fieldElementToHex(n Node) string {
