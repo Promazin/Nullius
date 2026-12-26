@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the three Nullius Soroban contracts and wire the verifier to the oracle.
+# Deploy and wire all 6 Nullius Soroban contracts (Protocol 30 / wasm32v1-none).
 
 set -euo pipefail
 
@@ -11,53 +11,66 @@ PASSPHRASE="Test SDF Network ; September 2015"
   PASSPHRASE="Public Global Stellar Network ; September 2015"
 }
 
-[[ -z "${DEPLOYER_SECRET:-}" ]] && { echo "ERROR: DEPLOYER_SECRET required"; exit 1; }
+: "${DEPLOYER_SECRET:?DEPLOYER_SECRET (S...) is required}"
+: "${ORACLE_SIGNERS_JSON:?ORACLE_SIGNERS_JSON (JSON array of >= 3 distinct G... addresses) is required}"
+: "${VERIFIER_KEY_HEX:?VERIFIER_KEY_HEX (Barretenberg 6.1.0 VK hex) is required}"
 
-echo "=== Nullius Deployment ($NETWORK) ==="
+SIGNER_COUNT=$(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert isinstance(s,list) and len(set(s))>=3, "need >=3 distinct signers"; print(len(s))' "$ORACLE_SIGNERS_JSON")
+echo "=== Nullius Deployment ($NETWORK, $SIGNER_COUNT committee signers) ==="
 
-cargo build --release --target wasm32-unknown-unknown 2>&1 | tail -3
-WASM="target/wasm32-unknown-unknown/release"
+stellar contract build
+WASM="target/wasm32v1-none/release"
 ARGS=(--source-account "$DEPLOYER_SECRET" --network "$NETWORK" --rpc-url "$RPC_URL" --network-passphrase "$PASSPHRASE")
 
 deploy() {
   local name=$1 wasm=$2
-  echo -n "Deploying $name … "
+  echo -n "Deploying $name ... "
   local id
   id=$(stellar contract deploy --wasm "$wasm" "${ARGS[@]}" 2>&1 | grep -E '^C[A-Z0-9]{55}$' | head -1)
   [[ -z "$id" ]] && { echo FAILED; exit 1; }
   echo "$id"
 }
 
-ADMIN=$(stellar account address --source "$DEPLOYER_SECRET")
+ADMIN=$(stellar keys address "$DEPLOYER_SECRET" 2>/dev/null || stellar account address --source "$DEPLOYER_SECRET")
 
 ORACLE_ID=$(deploy SanctionsOracle "$WASM/sanctions_oracle.wasm")
+ISSUER_ID=$(deploy IssuerRegistry "$WASM/issuer_registry.wasm")
 VERIFIER_ID=$(deploy NoirVerifier "$WASM/noir_verifier.wasm")
 NULLIFIER_ID=$(deploy NullifierRegistry "$WASM/nullifier_registry.wasm")
+GATE_ID=$(deploy NulliusGate "$WASM/nullius_gate.wasm")
+DEMO_POOL_ID=$(deploy DemoRwaPool "$WASM/demo_rwa_pool.wasm")
 
-echo "Initialising contracts…"
+echo "Initialising and wiring contracts..."
 
-# SanctionsOracle: admin + placeholder signer set (rotate via committee ceremony)
 stellar contract invoke --id "$ORACLE_ID" "${ARGS[@]}" -- \
-  init --admin "$ADMIN" --signers "[\"$ADMIN\"]"
+  init --admin "$ADMIN" --signers "$ORACLE_SIGNERS_JSON"
 
-# NoirVerifier: verifier key blob exported by `nargo vk`, hex-encoded
-VK_HEX="${VERIFIER_KEY_HEX:?Run 'cd circuit && nargo vk' and export VERIFIER_KEY_HEX}"
+stellar contract invoke --id "$ISSUER_ID" "${ARGS[@]}" -- \
+  init --admin "$ADMIN"
+
 stellar contract invoke --id "$VERIFIER_ID" "${ARGS[@]}" -- \
-  init --admin "$ADMIN" --verifier_key "$VK_HEX" --sanctions_oracle "$ORACLE_ID"
+  init --admin "$ADMIN" --verifier_key "$VERIFIER_KEY_HEX" --sanctions_oracle "$ORACLE_ID" --issuer_registry "$ISSUER_ID"
 
 stellar contract invoke --id "$NULLIFIER_ID" "${ARGS[@]}" -- \
   init --admin "$ADMIN"
 
-# Register the demo consumer as authorised to consume nullifiers
-if [[ -n "${CONSUMER_CONTRACT_ID:-}" ]]; then
-  stellar contract invoke --id "$NULLIFIER_ID" "${ARGS[@]}" -- \
-    register_consumer --consumer "$CONSUMER_CONTRACT_ID"
-fi
+stellar contract invoke --id "$GATE_ID" "${ARGS[@]}" -- \
+  init --admin "$ADMIN" --verifier "$VERIFIER_ID" --nullifier_registry "$NULLIFIER_ID"
+
+stellar contract invoke --id "$NULLIFIER_ID" "${ARGS[@]}" -- \
+  register_consumer --consumer "$GATE_ID"
+
+stellar contract invoke --id "$DEMO_POOL_ID" "${ARGS[@]}" -- \
+  init --admin "$ADMIN" --nullius_gate "$GATE_ID"
 
 cat > .env.contracts <<EOF
 SANCTIONS_ORACLE_CONTRACT_ID=$ORACLE_ID
+ISSUER_REGISTRY_CONTRACT_ID=$ISSUER_ID
 NOIR_VERIFIER_CONTRACT_ID=$VERIFIER_ID
 NULLIFIER_REGISTRY_CONTRACT_ID=$NULLIFIER_ID
+NULLIUS_GATE_CONTRACT_ID=$GATE_ID
+DEMO_RWA_POOL_CONTRACT_ID=$DEMO_POOL_ID
 EOF
 
-echo "=== Done ==="; cat .env.contracts
+echo "=== Done ==="
+cat .env.contracts

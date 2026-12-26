@@ -1,50 +1,26 @@
-# UltraHonk Verifier Port Plan (NoirVerifier)
+# UltraHonk Verifier (`NoirVerifier`)
 
-The `NoirVerifier` contract currently gates on administrative checks
-(paused, freshness, root match, expiry) and stubs the final cryptographic
-check. This document specifies the production port.
+`contracts/noir-verifier` integrates **`NethermindEth/rs-soroban-ultrahonk`** (`ultrahonk_soroban_verifier` with `Flavour::Zk`, targeting Barretenberg `6.1.0` / Noir `1.0.0` and Soroban SDK `30.x`).
 
-## Host functions available (Protocol 25 / X-Ray)
+## Public Inputs Layout (160 bytes)
 
-| Function | Purpose |
-|---|---|
-| `bn254_g1_add(p1, p2)` | transcript point accumulation |
-| `bn254_g1_mul(point, scalar)` | challenge-weighted commitments |
-| `bn254_multi_pairing_check(pairs)` | final KZG opening check |
-| `poseidon2_hash(inputs)` | Fiat–Shamir transcript sponge |
+`NoirVerifier::serialise_public_inputs` encodes the 5 circuit public inputs as concatenated 32-byte big-endian BN254 scalar field elements:
 
-## Verification algorithm outline
+| Offset | Field | Type |
+|---|---|---|
+| `0..32` | `smt_root` | `BytesN<32>` |
+| `32..64` | `issuer_root` | `BytesN<32>` |
+| `64..96` | `nullifier` | `BytesN<32>` |
+| `96..128` | `context` | `BytesN<32>` |
+| `128..160` | `proof_expiry` | `[0u8; 24] \|\| u64.to_be_bytes()` |
 
-1. Deserialise proof bytes into wire-format commitments (G1 points) and
-   polynomial evaluations (field elements).
-2. Load the verifier key from persistent storage (set at `init`).
-3. Build transcript: append public inputs (serialised via
-   `serialise_public_inputs`), then absorb each commitment in wire order.
-4. Derive Fiat–Shamir challenges via `poseidon2_hash` sponge rounds.
-5. Compute the linearisation commitment using `bn254_g1_add` /
-   `bn254_g1_mul` over the challenge-weighted point sequence.
-6. Emit the final KZG claim as pairing pairs and verify with
-   `bn254_multi_pairing_check`.
+## Pre-Flight & Cryptographic Verification
 
-## Cost envelope
+1. `SanctionsOracle`: rejects `OraclePaused` or stale/mismatched `smt_root` (`StaleSMTRoot`).
+2. `IssuerRegistry`: rejects `IssuerRegistryPaused` or mismatched `issuer_root` (`InvalidIssuerRoot`).
+3. Ledger clock: rejects `env.ledger().timestamp() > proof_expiry` (`ExpiredProof`).
+4. `UltraHonkVerifier::verify(&proof, &pi_bytes)` (BN254 + Keccak transcript, `Flavour::Zk`): returns `Valid` or `InvalidProof`.
 
-Nethermind's cost analysis of UltraHonk verification on Stellar
-(https://www.nethermind.io/blog/making-noir-verification-cheaper-on-stellar)
-places a ~200-constraint circuit within Soroban instruction limits when the
-transcript sponge uses the native Poseidon2 host function rather than a
-pure-Rust permutation. The Nullius circuit is dominated by 256 Poseidon2
-node hashes (circuit-side), but the *verifier* cost scales with the
-circuit's arithmetic size, not tree depth, because the tree walk happens
-inside the witness, not inside the verifier.
+## Auditability
 
-## Porting steps
-
-1. Export the verifier key: `nargo vk` → serialise into the `init` blob.
-2. Port `barretenberg/cpp/src/ultra_honk/ultra_verifier.cpp` to Rust,
-   replacing each group op with the Soroban host-function equivalent.
-3. Cross-check proof acceptance against `nargo verify` for the golden
-   witness committed under `circuit/Prover.toml`.
-4. Fuzz deserialisation: malformed proof bytes must fail closed, never
-   panic the contract instance.
-5. Instruction-budget test on testnet; raise `BaseFee` multiplier in the
-   oracle submitter if the verify invocation exceeds the default budget.
+`NoirVerifier` exposes `vk_bytes()` and `flavour()` so any consumer or auditor can inspect the pinned verification key and verify `Flavour::Zk` (witness-hiding).
