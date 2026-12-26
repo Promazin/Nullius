@@ -9,10 +9,15 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import {
   ProverBackend,
+  generateAgentClearance,
   generateClearance,
   requestAttestedCredential,
 } from './proof/generate';
-import { confirmTransaction, submitClearance } from './contracts/submit';
+import {
+  confirmTransaction,
+  submitAgentClearance,
+  submitClearance,
+} from './contracts/submit';
 import {
   AttestedCredential,
   Clearance,
@@ -79,10 +84,55 @@ export class Nullius {
   }
 
   /**
+   * Generates a delegated AI agent ZK clearance proof scoped to (consumerContractId, agentAddress).
+   */
+  async requestAgentClearance(
+    credential: AttestedCredential,
+    consumerContractId: string,
+    agentAddress: string,
+    prover: ProverBackend,
+  ): Promise<Clearance> {
+    if (!credential.identityHash || !credential.nullifierSecret || !credential.sigSLo) {
+      throw new NulliusError(
+        'credential must include identityHash, nullifierSecret, and anchor signature',
+        'MISSING_CREDENTIAL',
+      );
+    }
+
+    const { proof, publicInputs } = await generateAgentClearance(
+      this.config.oracleUrl,
+      credential,
+      consumerContractId,
+      agentAddress,
+      prover,
+    );
+
+    return {
+      proof,
+      publicInputs,
+      scopedTo: consumerContractId,
+      callerAddress: agentAddress,
+    };
+  }
+
+  /**
    * Submits a clearance proof to NulliusGate.verify_and_clear() in a single Soroban transaction.
    */
   async submit(clearance: Clearance, signerKeypair: Keypair): Promise<string> {
     return submitClearance(
+      this.config.sorobanRpc,
+      this.config.networkPassphrase,
+      signerKeypair,
+      this.config.deployment,
+      clearance,
+    );
+  }
+
+  /**
+   * Submits a delegated AI agent clearance proof to NulliusGate.verify_and_clear_agent().
+   */
+  async submitAgent(clearance: Clearance, signerKeypair: Keypair): Promise<string> {
+    return submitAgentClearance(
       this.config.sorobanRpc,
       this.config.networkPassphrase,
       signerKeypair,

@@ -69,6 +69,64 @@ export function buildVerifyAndClearArgs(clearance: Clearance): xdr.ScVal[] {
 }
 
 /**
+ * Builds the 5 ScVal arguments for NulliusGate.verify_and_clear_agent():
+ *   (submitter: Address, agent: Address, consumer: Address, proof: Bytes, public_inputs: PublicInputs)
+ */
+export function buildVerifyAndClearAgentArgs(
+  submitterAddress: string,
+  clearance: Clearance,
+): xdr.ScVal[] {
+  const [, consumerVal, proofVal, piVal] = buildVerifyAndClearArgs(clearance);
+  return [
+    new Address(submitterAddress).toScVal(),
+    new Address(clearance.callerAddress).toScVal(),
+    consumerVal,
+    proofVal,
+    piVal,
+  ];
+}
+
+/**
+ * Submits a delegated AI agent clearance proof to NulliusGate.verify_and_clear_agent().
+ */
+export async function submitAgentClearance(
+  serverUrl: string,
+  networkPassphrase: string,
+  signerKeypair: Keypair,
+  deployment: NulliusDeployment,
+  clearance: Clearance,
+): Promise<string> {
+  const server = new rpc.Server(serverUrl);
+  const account = await server.getAccount(signerKeypair.publicKey());
+  const gate = new Contract(deployment.nulliusGate);
+
+  const built = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase,
+  })
+    .addOperation(
+      gate.call(
+        'verify_and_clear_agent',
+        ...buildVerifyAndClearAgentArgs(signerKeypair.publicKey(), clearance),
+      ),
+    )
+    .setTimeout(60)
+    .build();
+
+  const prepared = await server.prepareTransaction(built);
+  prepared.sign(signerKeypair);
+
+  const resp = await server.sendTransaction(prepared);
+  if (resp.status === 'ERROR') {
+    throw new NulliusError(
+      `agent submission failed: ${JSON.stringify(resp.errorResult ?? '')}`,
+      'VERIFICATION_FAILED',
+    );
+  }
+  return resp.hash;
+}
+
+/**
  * Submits a clearance proof to NulliusGate.verify_and_clear() in a single
  * atomic Soroban transaction.
  */

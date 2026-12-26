@@ -12,9 +12,12 @@ export {
 } from './proof/poseidon2';
 
 export {
+  DOMAIN_AGENT_CTX,
+  buildAgentCircuitInputs,
   buildCircuitInputs,
   bytesToHex,
   createNoirJsBackend,
+  generateAgentClearance,
   generateClearance,
   hexToBytes,
   requestAttestedCredential,
@@ -23,9 +26,11 @@ export {
 export type { ProverBackend } from './proof/generate';
 
 export {
+  buildVerifyAndClearAgentArgs,
   buildVerifyAndClearArgs,
   confirmTransaction,
   parseVerificationResult,
+  submitAgentClearance,
   submitClearance,
 } from './contracts/submit';
 

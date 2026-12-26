@@ -26,6 +26,7 @@ import {
 } from './poseidon2';
 
 const DOMAIN_NULLIFIER = 2n;
+export const DOMAIN_AGENT_CTX = 5n;
 
 export interface ProverBackend {
   prove(circuitInputs: Record<string, unknown>): Promise<Uint8Array>;
@@ -126,13 +127,16 @@ export function buildCircuitInputs(
   callerAddress: string,
   proofExpiry: number,
   epochWeek: number = weekNumber(),
+  isDelegatedAgent: boolean = false,
 ): {
   inputs: Record<string, unknown>;
   publicInputs: CircuitPublicInputs;
 } {
   const consumerField = strKeyToBigInt(consumerContractAddress);
-  const callerField = strKeyToBigInt(callerAddress);
-  const contextVal = poseidon2Hash([consumerField, callerField, BigInt(epochWeek)]);
+  const subjectField = strKeyToBigInt(callerAddress);
+  const contextVal = isDelegatedAgent
+    ? poseidon2Hash([DOMAIN_AGENT_CTX, consumerField, subjectField, BigInt(epochWeek)])
+    : poseidon2Hash([consumerField, subjectField, BigInt(epochWeek)]);
 
   const secretClean = credential.nullifierSecret.startsWith('0x')
     ? credential.nullifierSecret.slice(2)
@@ -202,7 +206,34 @@ export function createNoirJsBackend(compiledCircuit: unknown): ProverBackend {
 }
 
 /**
- * Generates the full clearance artefact for a consumer contract + caller.
+ * Builds the 21-field Noir circuit input map scoped to a delegated AI agent wallet (x402 / MPP).
+ */
+export function buildAgentCircuitInputs(
+  credential: AttestedCredential,
+  witness: MerkleWitness,
+  smtRoot: Hex32,
+  consumerContractAddress: string,
+  agentAddress: string,
+  proofExpiry: number,
+  epochWeek: number = weekNumber(),
+): {
+  inputs: Record<string, unknown>;
+  publicInputs: CircuitPublicInputs;
+} {
+  return buildCircuitInputs(
+    credential,
+    witness,
+    smtRoot,
+    consumerContractAddress,
+    agentAddress,
+    proofExpiry,
+    epochWeek,
+    true,
+  );
+}
+
+/**
+ * Generates the full clearance artefact for a consumer contract + caller (or delegated agent).
  */
 export async function generateClearance(
   oracleBaseUrl: string,
@@ -211,6 +242,7 @@ export async function generateClearance(
   callerAddress: string,
   prover: ProverBackend,
   smtRootOverride?: Hex32,
+  isDelegatedAgent: boolean = false,
 ): Promise<{
   proof: string;
   publicInputs: CircuitPublicInputs;
@@ -228,6 +260,8 @@ export async function generateClearance(
     consumerAddress,
     callerAddress,
     proofExpiry,
+    weekNumber(),
+    isDelegatedAgent,
   );
 
   let proofBytes: Uint8Array;
@@ -241,4 +275,27 @@ export async function generateClearance(
     proof: bytesToHex(proofBytes),
     publicInputs,
   };
+}
+
+/** Generates a delegated AI agent clearance artefact (x402 / MPP). */
+export async function generateAgentClearance(
+  oracleBaseUrl: string,
+  credential: AttestedCredential,
+  consumerAddress: string,
+  agentAddress: string,
+  prover: ProverBackend,
+  smtRootOverride?: Hex32,
+): Promise<{
+  proof: string;
+  publicInputs: CircuitPublicInputs;
+}> {
+  return generateClearance(
+    oracleBaseUrl,
+    credential,
+    consumerAddress,
+    agentAddress,
+    prover,
+    smtRootOverride,
+    true,
+  );
 }

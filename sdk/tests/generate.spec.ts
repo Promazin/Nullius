@@ -98,6 +98,50 @@ describe('SDK proof & poseidon2 modules', () => {
     ]);
   });
 
+  it('buildAgentCircuitInputs domain-separates agent context and buildVerifyAndClearAgentArgs encodes 5 args', async () => {
+    const { buildAgentCircuitInputs, buildCircuitInputs } = await import('../src/proof/generate');
+    const { buildVerifyAndClearAgentArgs } = await import('../src/contracts/submit');
+    const agent = Keypair.random().publicKey();
+    const submitter = Keypair.random().publicKey();
+    const consumer = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
+
+    const cred = {
+      identityHash: '00'.repeat(31) + '42',
+      nullifierSecret: '00'.repeat(31) + '99',
+      issuerId: 1,
+      issuerPkX: '01'.repeat(32),
+      issuerPkY: '02'.repeat(32),
+      credIssuedAt: 1700000000,
+      credExpiresAt: 1800000000,
+      credNonce: '00'.repeat(31) + '01',
+      sigRX: '03'.repeat(32),
+      sigRY: '04'.repeat(32),
+      sigSLo: '05'.repeat(32),
+      sigSHi: '06'.repeat(32),
+      issuerMerklePath: Array(16).fill('00'.repeat(32)),
+      issuerMerkleIndices: Array(16).fill(false),
+      issuerRoot: '07'.repeat(32),
+    };
+    const witness = {
+      path: Array(256).fill('00'.repeat(32)),
+      indices: Array(256).fill(false),
+    };
+
+    const humanOut = buildCircuitInputs(cred, witness, '08'.repeat(32), consumer, agent, 1750000000, 2000);
+    const agentOut = buildAgentCircuitInputs(cred, witness, '08'.repeat(32), consumer, agent, 1750000000, 2000);
+
+    expect(agentOut.publicInputs.context).not.toBe(humanOut.publicInputs.context);
+    expect(agentOut.publicInputs.nullifier).not.toBe(humanOut.publicInputs.nullifier);
+
+    const agentArgs = buildVerifyAndClearAgentArgs(submitter, {
+      proof: 'ab'.repeat(32),
+      scopedTo: consumer,
+      callerAddress: agent,
+      publicInputs: agentOut.publicInputs,
+    });
+    expect(agentArgs).toHaveLength(5);
+  });
+
   it('requestWitness throws SANCTIONED when oracle reports list presence', async () => {
     vi.stubGlobal(
       'fetch',
