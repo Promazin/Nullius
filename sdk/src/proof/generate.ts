@@ -1,16 +1,17 @@
 /**
- * Proof generation — runs the Nullius Noir circuit entirely client-side.
+ * Proof generation — runs the Nullius attested-identity Noir circuit client-side.
  *
  * The oracle never sees the nullifier secret. The flow:
- *   1. Request Merkle witness from the oracle (identity hash only).
- *   2. Derive the context for the target consumer contract.
- *   3. Compute the nullifier from the secret and context.
- *   4. Execute the Noir circuit with witness + public inputs.
- *   5. Return proof bytes + public inputs for on-chain submission.
+ *   1. Obtain an anchor-signed AttestedCredential from POST /sep12/issue.
+ *   2. Request a Merkle non-membership witness from the oracle (POST /prove).
+ *   3. Derive context = Poseidon2(consumer, caller, week_number) and
+ *      nullifier = Poseidon2(2, nullifier_secret, context) locally.
+ *   4. Execute the Noir circuit + UltraHonk backend (keccakZK) locally.
+ *   5. Return proof bytes + 5 public inputs for NulliusGate.verify_and_clear.
  */
 
 import {
-  ClearanceCredential,
+  AttestedCredential,
   CircuitPublicInputs,
   Hex32,
   MerkleWitness,
@@ -18,25 +19,23 @@ import {
   ProofRequestResult,
   weekNumber,
 } from '../types';
+import {
+  bigIntToHex32,
+  poseidon2Hash,
+  strKeyToBigInt,
+} from './poseidon2';
 
-/** Poseidon2 over BN254 — browser build via @aztec/bb.js / noir_js backend. */
-async function poseidon2Pair(a: Hex32, b: Hex32): Promise<Hex32> {
-  // noir_js exposes the circuit's hash functions; the SDK calls the
-  // backend's pedantic Poseidon2 through the compiled witness generator.
-  // Implementation delegates to @aztec/bb.js at runtime.
-  const { Barretenberg } = await import('@aztec/bb.js');
-  const bb = await Barretenberg.new();
-  const aBytes = hexToBytes(a);
-  const bBytes = hexToBytes(b);
-  const out = await bb.poseidon2Hash(new Uint8Array([...aBytes, ...bBytes]));
-  return bytesToHex(out);
+const DOMAIN_NULLIFIER = 2n;
+
+export interface ProverBackend {
+  prove(circuitInputs: Record<string, unknown>): Promise<Uint8Array>;
 }
 
 export function hexToBytes(h: string): Uint8Array {
   const clean = h.startsWith('0x') ? h.slice(2) : h;
   const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(clean.substr(i * 2, 2), 16);
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
@@ -45,6 +44,39 @@ export function bytesToHex(b: Uint8Array): string {
   return Array.from(b)
     .map((x) => x.toString(16).padStart(2, '0'))
     .join('');
+}
+
+function generateNullifierSecret(): Hex32 {
+  const bytes = new Uint8Array(31);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytesToHex(bytes).padStart(64, '0');
+}
+
+/** Requests a SEP-12 anchor-signed credential and pairs it with a local nullifierSecret. */
+export async function requestAttestedCredential(
+  issuerBaseUrl: string,
+  subject: { fullName: string; primaryId: string; identityHash?: Hex32 },
+): Promise<AttestedCredential> {
+  let resp: Response;
+  try {
+    resp = await fetch(`${issuerBaseUrl.replace(/\/$/, '')}/sep12/issue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(subject),
+    });
+  } catch (e) {
+    throw new NulliusError(`issuer unreachable: ${e}`, 'ISSUER_UNREACHABLE');
+  }
+
+  if (!resp.ok) {
+    throw new NulliusError(`issuer returned HTTP ${resp.status}`, 'ISSUER_UNREACHABLE');
+  }
+
+  const data = (await resp.json()) as Omit<AttestedCredential, 'nullifierSecret'>;
+  return {
+    ...data,
+    nullifierSecret: generateNullifierSecret(),
+  };
 }
 
 /** Requests a Merkle non-membership witness from the oracle. */
@@ -80,50 +112,104 @@ export async function requestWitness(
   return result;
 }
 
-/** Builds the circuit input map for noir_js execution. */
-export async function buildCircuitInputs(
-  credential: ClearanceCredential,
+function toFieldHex(h: string): string {
+  const clean = h.startsWith('0x') ? h.slice(2) : h;
+  return '0x' + clean.padStart(64, '0');
+}
+
+/** Builds the 21-field Noir circuit input map matching circuit/src/main.nr. */
+export function buildCircuitInputs(
+  credential: AttestedCredential,
   witness: MerkleWitness,
   smtRoot: Hex32,
   consumerContractAddress: string,
-  expiry: number,
-): Promise<Record<string, unknown>> {
-  // context = Poseidon2(consumer_contract_address_field, week_number)
-  const contractField = bytesToHex(hexToBytes(consumerContractAddress)).slice(0, 64);
-  const context = await poseidon2Pair(contractField, weekField());
+  callerAddress: string,
+  proofExpiry: number,
+  epochWeek: number = weekNumber(),
+): {
+  inputs: Record<string, unknown>;
+  publicInputs: CircuitPublicInputs;
+} {
+  const consumerField = strKeyToBigInt(consumerContractAddress);
+  const callerField = strKeyToBigInt(callerAddress);
+  const contextVal = poseidon2Hash([consumerField, callerField, BigInt(epochWeek)]);
 
-  // nullifier = Poseidon2(nullifier_secret, context)
-  const nullifier = await poseidon2Pair(credential.nullifierSecret, context);
+  const secretClean = credential.nullifierSecret.startsWith('0x')
+    ? credential.nullifierSecret.slice(2)
+    : credential.nullifierSecret;
+  const nullifierVal = poseidon2Hash([
+    DOMAIN_NULLIFIER,
+    BigInt('0x' + secretClean),
+    contextVal,
+  ]);
+
+  const contextHex = bigIntToHex32(contextVal);
+  const nullifierHex = bigIntToHex32(nullifierVal);
+
+  const inputs: Record<string, unknown> = {
+    identity_hash: toFieldHex(credential.identityHash),
+    nullifier_secret: toFieldHex(credential.nullifierSecret),
+    issuer_id: toFieldHex(BigInt(credential.issuerId).toString(16)),
+    issuer_pk_x: toFieldHex(credential.issuerPkX),
+    issuer_pk_y: toFieldHex(credential.issuerPkY),
+    cred_issued_at: credential.credIssuedAt,
+    cred_expires_at: credential.credExpiresAt,
+    cred_nonce: toFieldHex(credential.credNonce),
+    sig_r_x: toFieldHex(credential.sigRX),
+    sig_r_y: toFieldHex(credential.sigRY),
+    sig_s_lo: toFieldHex(credential.sigSLo),
+    sig_s_hi: toFieldHex(credential.sigSHi),
+    issuer_merkle_path: credential.issuerMerklePath.map(toFieldHex),
+    issuer_merkle_indices: credential.issuerMerkleIndices,
+    smt_merkle_path: witness.path.map(toFieldHex),
+    smt_merkle_indices: witness.indices,
+    smt_root: toFieldHex(smtRoot),
+    issuer_root: toFieldHex(credential.issuerRoot),
+    nullifier: toFieldHex(nullifierHex),
+    context: toFieldHex(contextHex),
+    proof_expiry: proofExpiry,
+  };
 
   return {
-    identity_hash: credential.identityHash,
-    nullifier_secret: credential.nullifierSecret,
-    merkle_path: witness.path,
-    merkle_indices: witness.indices,
-    smt_root: smtRoot,
-    nullifier,
-    context,
-    expiry,
+    inputs,
+    publicInputs: {
+      smtRoot: smtRoot.replace(/^0x/, ''),
+      issuerRoot: credential.issuerRoot.replace(/^0x/, ''),
+      nullifier: nullifierHex,
+      context: contextHex,
+      proofExpiry,
+    },
   };
 }
 
-function weekField(): Hex32 {
-  const w = weekNumber();
-  return w.toString(16).padStart(64, '0');
+/**
+ * Creates a ProverBackend backed by @noir-lang/noir_js + @aztec/bb.js (UltraHonk keccakZK).
+ */
+export function createNoirJsBackend(compiledCircuit: unknown): ProverBackend {
+  return {
+    async prove(circuitInputs: Record<string, unknown>): Promise<Uint8Array> {
+      const noirPkg = '@noir-lang/noir_js';
+      const bbPkg = '@aztec/bb.js';
+      const { Noir } = (await import(noirPkg)) as { Noir: new (c: unknown) => { execute: (i: unknown) => Promise<{ witness: Uint8Array }> } };
+      const { UltraHonkBackend } = (await import(bbPkg)) as { UltraHonkBackend: new (b: string) => { generateProof: (w: Uint8Array, o: { keccakZK: boolean }) => Promise<{ proof: Uint8Array }> } };
+      const noir = new Noir(compiledCircuit as never);
+      const { witness } = await noir.execute(circuitInputs as never);
+      const backend = new UltraHonkBackend((compiledCircuit as { bytecode: string }).bytecode);
+      const { proof } = await backend.generateProof(witness, { keccakZK: true });
+      return proof;
+    },
+  };
 }
 
 /**
- * Generates the full clearance artefact for a consumer contract.
- *
- * @param oracleBaseUrl   Oracle /prove endpoint base URL.
- * @param credential      Client-side credential (identity hash + nullifier secret).
- * @param consumerAddress The Soroban contract the clearance is scoped to.
- * @param smtRootOverride Optional root override (defaults to oracle root).
+ * Generates the full clearance artefact for a consumer contract + caller.
  */
 export async function generateClearance(
   oracleBaseUrl: string,
-  credential: ClearanceCredential,
+  credential: AttestedCredential,
   consumerAddress: string,
+  callerAddress: string,
+  prover: ProverBackend,
   smtRootOverride?: Hex32,
 ): Promise<{
   proof: string;
@@ -131,34 +217,28 @@ export async function generateClearance(
 }> {
   const result = await requestWitness(oracleBaseUrl, credential.identityHash);
   const smtRoot = smtRootOverride ?? result.smtRoot!;
-  const expiry = result.recommendedExpiry ?? Math.floor(Date.now() / 1000) + 7 * 24 * 3600;
+  const maxExpiry = credential.credExpiresAt;
+  const recommended = result.recommendedExpiry ?? Math.floor(Date.now() / 1000) + 7 * 24 * 3600;
+  const proofExpiry = Math.min(recommended, maxExpiry);
 
-  const inputs = await buildCircuitInputs(
+  const { inputs, publicInputs } = buildCircuitInputs(
     credential,
     { path: result.merklePath!, indices: result.merkleIndices ?? [] },
     smtRoot,
     consumerAddress,
-    expiry,
+    callerAddress,
+    proofExpiry,
   );
 
-  // Execute the Noir circuit via noir_js.
-  // The compiled circuit artifact is loaded from ../circuit/target.
-  let proof: string;
+  let proofBytes: Uint8Array;
   try {
-    const { Noir } = await import('@noir-lang/noir_js');
-    const circuit = await import('noir_smt_circuit');
-    const noir = new Noir(circuit.default);
-    const execution = await noir.executeFinalNoirWitness(inputs as never);
-    proof = bytesToHex(new Uint8Array(await execution.proof()));
+    proofBytes = await prover.prove(inputs);
   } catch (e) {
     throw new NulliusError(`circuit execution failed: ${e}`, 'PROOF_GENERATION_FAILED');
   }
 
-  const nullifier = inputs.nullifier as Hex32;
-  const context = inputs.context as Hex32;
-
   return {
-    proof,
-    publicInputs: { smtRoot, nullifier, context, expiry },
+    proof: bytesToHex(proofBytes),
+    publicInputs,
   };
 }

@@ -6,6 +6,7 @@ members = [
     "contracts/nullifier-registry",
     "contracts/noir-verifier",
     "contracts/nullius-gate",
+    "examples/demo-rwa-pool",
 ]
 
 [workspace.dependencies]
