@@ -7,6 +7,7 @@ members = [
     "contracts/noir-verifier",
     "contracts/nullius-gate",
     "examples/demo-rwa-pool",
+    "examples/rwa-compliant-token",
 ]
 
 [workspace.dependencies]
